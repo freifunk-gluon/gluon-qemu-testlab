@@ -1,18 +1,17 @@
 #!/usr/bin/env python3
-import sys
 import random
-sys.path.append(".")
-from pynet import *
+
+from gluon_qemu_testlab.pynet import Node, connect, finish, start
 
 NODE_COUNT = 30
 
 nodes = []
 
-for i in range(NODE_COUNT):
+for _ in range(NODE_COUNT):
     n = Node()
 
     if len(nodes) > 0:
-        connect(n, random.choice(nodes))
+        connect(n, random.choice(nodes))  # noqa: S311
 
     nodes.append(n)
 

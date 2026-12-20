@@ -1,7 +1,5 @@
 #!/usr/bin/env python3
-import sys
-sys.path.append(".")
-from pynet import *
+from gluon_qemu_testlab.pynet import Node, connect, finish, start
 
 # see https://www.open-mesh.org/attachments/download/42/bottle.png
 

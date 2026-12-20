@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
-import sys
-sys.path.append(".")
-from pynet import *
+from gluon_qemu_testlab.pynet import Node, connect, finish, start
 
 a = Node()
-for i in range(3):
+for _ in range(3):
     b = Node()
     connect(a, b)
     a = b

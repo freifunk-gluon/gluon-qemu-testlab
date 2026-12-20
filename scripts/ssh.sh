@@ -8,5 +8,7 @@ if ! echo "$script" | grep node > /dev/null; then
 fi
 
 node_id=$(echo "$script" | sed 's_^node__' | sed 's_.sh__')
+slot=${PYNET_SLOT:-0}
+port=$((22000 + slot * 200 + 100 + node_id))
 
-ssh -o UserKnownHostsFile=/dev/null -o StrictHostKeyChecking=no -i $(dirname "$0")/id_rsa.key root@localhost -p $(python -c "print(22100+$node_id)")
+ssh -o UserKnownHostsFile=/dev/null -o StrictHostKeyChecking=no -i "$(dirname "$0")/../ssh/id_ed25519.key" root@localhost -p "$port"
