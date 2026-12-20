@@ -1,0 +1,49 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gluon-qemu-testlab"
+dynamic = ["version"]
+description = "Run Gluon firmware images as QEMU guests and drive virtual mesh topologies over SSH"
+readme = "README.md"
+requires-python = ">=3.11"
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Software Development :: Testing",
+    "Topic :: System :: Networking",
+]
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [
+    { name = "Leonardo Mörlein", email = "me@irrelefant.net" },
+    { name = "Maciej Krüger", email = "mkg20001@gmail.com" },
+    { name = "Florian Maurer", email = "fmaurer@disroot.org" },
+]
+dependencies = [
+    "asyncssh>=2.14",
+]
+
+[project.optional-dependencies]
+firewall = [
+    "scapy",
+]
+
+[project.urls]
+Homepage = "https://github.com/freifunk-gluon/gluon-qemu-testlab"
+
+[tool.setuptools]
+packages = ["gluon_qemu_testlab"]
+
+[tool.setuptools.dynamic]
+version = { attr = "gluon_qemu_testlab.__version__" }
+

@@ -6,6 +6,13 @@ logs/*.log
 ptys/*
 !ptys/.keep
 __pycache__
+*.egg-info
+.venv
+.ruff_cache/
+.pytest_cache/
+.coverage
+coverage.xml
+htmlcov/
 secret/noise*
 dist
 build
