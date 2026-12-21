@@ -8,25 +8,23 @@ plugs into the tables and branches below.
 
 import atexit
 import os
-import shlex
 import subprocess
 import sys
 import tempfile
 import time
 from itertools import pairwise
+from pathlib import Path
 
-from .pynet import SLOT, Node, connect
+from .pynet import SLOT, Node, connect, find_program
 
 __all__ = [
-    'PROTOCOLS', 'CONVERGENCE_TIMEOUT',
-    'pair', 'chain', 'full_mesh',
-    'proto', 'wait_neighbours', 'node_addr', 'wait_connected',
-    'wait_all_connected', 'ping',
-    'V4_TARGET', 'V6_TARGET', 'DNS_NAME', 'wait_uplink', 'uplink_routable',
-    'reaches_internet', 'resolves_dns', 'as_mesh_vpn',
-    'respondd_dev', 'RESPONDD_MAXDELAY', 'respondd_query',
-    'send_from', 'capture_while', 'mesh_dev', 'mesh_tx', 'flood_multicast',
-    'dump_firewall', 'attach_client', 'Client',
+    'CONVERGENCE_TIMEOUT', 'DNS_NAME', 'PROTOCOLS', 'RESPONDD_MAXDELAY',
+    'V4_TARGET', 'V6_TARGET', 'Client', 'as_mesh_vpn', 'attach_client',
+    'capture_while', 'chain', 'dump_firewall', 'flood_multicast',
+    'full_mesh', 'mesh_dev', 'mesh_tx', 'node_addr', 'pair', 'ping', 'proto',
+    'reaches_internet', 'resolves_dns', 'respondd_dev', 'respondd_query',
+    'send_from', 'uplink_routable', 'wait_all_connected', 'wait_connected',
+    'wait_neighbours', 'wait_uplink',
 ]
 
 #: Routing protocols the rig knows how to drive.
@@ -224,32 +222,37 @@ def send_from(client, scapy_expr):
     a virtualenv."""
     prog = (f'from scapy.all import *\nIFACE={client.at.if_client!r}\n'
             f'{scapy_expr}\n')
-    return client._ns(f'{shlex.quote(sys.executable)} -c {shlex.quote(prog)}')
+    return client.run([sys.executable, '-c', prog])
 
 
 def capture_while(client, pcap_filter, action, seconds=4):
     """Capture on a client's interface while action() runs, and return
     the number of matching packets that arrived."""
+    ip = find_program('ip')
+    tcpdump = find_program('tcpdump')
     with tempfile.TemporaryDirectory(prefix='gluon-qemu-pcap-') as tmpdir:
-        pcap = os.path.join(tmpdir, 'capture.pcap')
-        tcpdump = subprocess.Popen(
-            ['ip', 'netns', 'exec', client.netns, 'tcpdump', '-p', '-U',
-                '-i', client.at.if_client, '-w', pcap, pcap_filter],
+        pcap = Path(tmpdir) / 'capture.pcap'
+        proc = subprocess.Popen(  # noqa: S603
+            [ip, 'netns', 'exec', client.netns, tcpdump, '-p', '-U',
+             '-i', client.at.if_client, '-w', str(pcap), pcap_filter],
             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         try:
             time.sleep(1.5)  # let tcpdump attach before anything is sent
             action()
             time.sleep(seconds)
         finally:
-            tcpdump.terminate()
-            _, err = tcpdump.communicate()
-        if tcpdump.returncode not in (0, -15):
-            raise Exception(f'tcpdump failed ({tcpdump.returncode}): '
-                + err.decode(errors='replace'))
-        res = subprocess.run(
-            ['tcpdump', '-nn', '-r', pcap], capture_output=True, text=True)
+            proc.terminate()
+            _, err = proc.communicate()
+        if proc.returncode not in (0, -15):
+            msg = (f'tcpdump failed ({proc.returncode}): '
+                   + err.decode(errors='replace'))
+            raise Exception(msg)
+        res = subprocess.run(  # noqa: S603
+            [tcpdump, '-nn', '-r', str(pcap)],
+            capture_output=True, text=True, check=False)
         if res.returncode != 0:
-            raise Exception('tcpdump failed to read capture: ' + res.stderr)
+            msg = 'tcpdump failed to read capture: ' + res.stderr
+            raise Exception(msg)
         return len([line for line in res.stdout.splitlines() if line.strip()])
 
 
@@ -288,14 +291,14 @@ def dump_firewall(node):
     """The ebtables tables plus fw3's ip6tables rules, also written to
     the node log."""
     # ebtables-tiny is installed under either name
+    ebtables_filter = ('ebtables -t filter -L 2>/dev/null'
+                       ' || ebtables-tiny -t filter -L 2>/dev/null')
+    ebtables_nat = ('ebtables -t nat -L 2>/dev/null'
+                    ' || ebtables-tiny -t nat -L 2>/dev/null')
     parts = []
     for label, cmd in (
-        ('ebtables-filter',
-            'ebtables -t filter -L 2>/dev/null'
-            ' || ebtables-tiny -t filter -L 2>/dev/null'),
-        ('ebtables-nat',
-            'ebtables -t nat -L 2>/dev/null'
-            ' || ebtables-tiny -t nat -L 2>/dev/null'),
+        ('ebtables-filter', ebtables_filter),
+        ('ebtables-nat', ebtables_nat),
         ('ip6tables', 'ip6tables -L -n 2>/dev/null'),
     ):
         _, out = node.execute(cmd)
@@ -338,29 +341,40 @@ class Client:
         self._attached = set()
         self._closed = False
 
-        self._host('ip netns del ' + self.netns, check=False)
-        self._host('ip netns add ' + self.netns)
-        self._ns('ip link set lo up')
+        ip = find_program('ip')
+        self._host([ip, 'netns', 'del', self.netns], check=False)
+        self._host([ip, 'netns', 'add', self.netns])
+        self.run([ip, 'link', 'set', 'lo', 'up'])
         _clients.append(self)
         for node in nodes:
             if self._tap_exists(node):
                 self._attach(node)
 
-    def _host(self, cmd, check=True):
-        res = subprocess.run(
-            cmd, shell=True, capture_output=True, text=True)
+    def _host(self, args, check=True):
+        res = subprocess.run(  # noqa: S603
+            args, capture_output=True, text=True, check=False)
         if check and res.returncode != 0:
             # CalledProcessError hides captured stderr; include it
-            raise Exception(f'host command failed: {cmd}\n{res.stdout}{res.stderr}')
+            cmd = ' '.join(str(arg) for arg in args)
+            msg = f'host command failed: {cmd}\n{res.stdout}{res.stderr}'
+            raise Exception(msg)
         return res.stdout
 
-    def _ns(self, cmd, check=True):
-        return self._host(f'ip netns exec {self.netns} {cmd}', check=check)
+    def run(self, cmd, check=True):
+        """Run a command in the client's network namespace. ``cmd`` is
+        either an argv sequence or a shell command string."""
+        ip = find_program('ip')
+        if isinstance(cmd, str):
+            args = [find_program('bash'), '-c', cmd]
+        else:
+            args = [str(part) for part in cmd]
+        return self._host(
+            [ip, 'netns', 'exec', self.netns, *args], check=check)
 
     def _tap_exists(self, node):
-        res = subprocess.run(
-            ['ip', 'link', 'show', 'dev', node.if_client],
-            capture_output=True, text=True)
+        res = subprocess.run(  # noqa: S603
+            [find_program('ip'), 'link', 'show', 'dev', node.if_client],
+            capture_output=True, text=True, check=False)
         return res.returncode == 0
 
     def _attach(self, node):
@@ -368,30 +382,36 @@ class Client:
             return
         if not self._tap_exists(node):
             raise Exception(
-                f'client tap {node.if_client} does not exist; call start() before '
-                'Client.move_to()')
-        self._host(f'ip link set {node.if_client} netns {self.netns}')
+                f'client tap {node.if_client} does not exist; call start() '
+                'before Client.move_to()')
+        ip = find_program('ip')
+        self._host(
+            [ip, 'link', 'set', node.if_client, 'netns', self.netns])
         self._attached.add(node)
 
     def move_to(self, node):
         """Bring the client up behind a node, keeping its MAC and
         address, which makes the move a roam."""
+        ip = find_program('ip')
         if self.at is not None:
-            self._ns('ip -6 addr flush dev ' + self.at.if_client)
-            self._ns(f'ip link set {self.at.if_client} down')
+            self.run([ip, '-6', 'addr', 'flush', 'dev', self.at.if_client])
+            self.run([ip, 'link', 'set', self.at.if_client, 'down'])
 
         self._attach(node)
         tap = node.if_client
-        self._ns(f'ip link set {tap} address {self.mac} down')
-        self._ns(f'ip link set {tap} up')
+        self.run([ip, 'link', 'set', tap, 'address', self.mac, 'down'])
+        self.run([ip, 'link', 'set', tap, 'up'])
         self.at = node
 
     def wait_addr(self, timeout=60):
         """Wait for the SLAAC address on the current node's tap."""
+        ip = find_program('ip')
         for _ in range(timeout):
-            out = self._ns(f'ip -6 addr show dev {self.at.if_client} scope global')
-            for line in out.split('\n'):
-                line = line.strip()
+            out = self.run(
+                [ip, '-6', 'addr', 'show', 'dev', self.at.if_client,
+                 'scope', 'global'])
+            for raw_line in out.split('\n'):
+                line = raw_line.strip()
                 if line.startswith('inet6 ') and 'tentative' not in line:
                     return line.split()[1].split('/')[0]
             time.sleep(1)
@@ -399,14 +419,15 @@ class Client:
 
     def succeed(self, cmd):
         """Run a command in the client's network namespace."""
-        return self._ns(cmd)
+        return self.run(cmd)
 
     def close(self):
         """Delete the client's network namespace."""
         if self._closed:
             return
         self._closed = True
-        self._host('ip netns del ' + self.netns, check=False)
+        ip = find_program('ip')
+        self._host([ip, 'netns', 'del', self.netns], check=False)
 
 
 _clients = []

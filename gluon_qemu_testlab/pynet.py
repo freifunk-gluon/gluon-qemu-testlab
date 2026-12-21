@@ -1,15 +1,17 @@
-import os
-import time
-import atexit
-import shutil
-import shlex
-import asyncio
 import argparse
-import asyncssh
+import asyncio
+import atexit
+import contextlib
 import ipaddress
+import os
+import shlex
+import shutil
 import subprocess
-from operator import itemgetter
+import tempfile
+import time
+from pathlib import Path
 
+import asyncssh
 
 image = os.environ.get('GLUON_IMAGE', 'image.img')
 
@@ -26,7 +28,7 @@ SSH_PUBKEY_FILE = SSH_KEY_FILE + '.pub'
 HOST_ID = 1
 
 __all__ = [
-    'Node', 'connect', 'start', 'finish', 'SLOT', 'retry', 'image',
+    'SLOT', 'Node', 'connect', 'finish', 'image', 'retry', 'start',
 ]
 
 
@@ -105,7 +107,8 @@ class Node:
 
     def uci_set(self, config, section, option, value):
         """Set a uci option, applied before gluon-reconfigure runs."""
-        self.uci_sets += [f"uci set {config}.{section}.{option}={shlex.quote(str(value))}"]
+        value = shlex.quote(str(value))
+        self.uci_sets += [f"uci set {config}.{section}.{option}={value}"]
         self.uci_commits += [f"uci commit {config}"]
 
     def set_domain(self, domain_code):
@@ -121,7 +124,7 @@ class Node:
     def execute_in_background(self, cmd, _msg=True):
         """Start a command on the node without waiting. The handle's
         ``cancel()`` interrupts it and waits for it to end."""
-        class bg_cmd:
+        class BackgroundCommand:
             def __init__(self, node, cmd):
                 self.cmd = cmd
                 self.node = node
@@ -129,7 +132,8 @@ class Node:
 
                 async def _async_execute():
                     async with Node.ssh_conn(self.node) as conn:
-                        res = await conn.create_process(cmd, stderr=asyncssh.STDOUT)
+                        res = await conn.create_process(
+                            cmd, stderr=asyncssh.STDOUT)
                         self.process = res
                         return await res.wait()
 
@@ -146,17 +150,15 @@ class Node:
                 if self.process is None and not self.task.done():
                     loop.run_until_complete(wait_started())
                 if self.process is not None and not self.task.done():
-                    try:
+                    with contextlib.suppress(Exception):
                         self.process.send_signal('INT')
-                    except Exception:
-                        pass
                 if not self.task.done():
                     loop.run_until_complete(self.task)
                 else:
                     self.task.result()
                 self.node.dbg(f'Sent SIGINT to command "{self.cmd}".')
 
-        return bg_cmd(self, cmd)
+        return BackgroundCommand(self, cmd)
 
     def execute(self, cmd):
         """Run a shell command on the node and return
@@ -173,15 +175,17 @@ class Node:
         status, stdout = self.execute(cmd)
 
         if status != 0:
-            msg = f'Expected success: command "{cmd}" failed with exit status {status}.'
+            msg = (f'Expected success: command "{cmd}" failed with '
+                   f'exit status {status}.')
             self.dbg(msg)
             self.dbg('Stdout/stderr was:')
             for line in stdout.split('\n'):
                 self.dbg('| ' + line)
             raise Exception(msg)
-        else:
-            self.dbg(f'Expected success: command "{cmd}" succeeded with exit status {status}.')
-            return stdout
+        self.dbg(
+            f'Expected success: command "{cmd}" succeeded with '
+            f'exit status {status}.')
+        return stdout
 
     def wait_until_succeeds(self, cmd, timeout=180):
         """Run a command once a second until it exits zero (wall-clock
@@ -193,9 +197,8 @@ class Node:
             if is_last_attempt:
                 output = self.succeed(cmd)
                 return True
-            else:
-                status, output = self.execute(cmd)
-                return status == 0
+            status, output = self.execute(cmd)
+            return status == 0
 
         self.dbg(f'Waiting until "{cmd}" succeeds.')
         retry(check_success, timeout)
@@ -216,7 +219,7 @@ class Node:
                 ifname = self.node.if_client
                 host_id = HOST_ID
                 lladdr = (f'fe80::5054:{host_id:02x}ff:fe{self.node.id:02x}'
-                    ':3402')
+                          ':3402')
                 addr = lladdr + '%' + ifname
                 port = 22
             else:
@@ -225,48 +228,59 @@ class Node:
                 if self.node.configured:
                     port += 100
 
-            keyfile = os.path.join(workdir, 'ssh', SSH_KEY_FILE)
-            conn = lambda: asyncssh.connect(addr, username='root', port=port, known_hosts=None, client_keys=[keyfile])
+            keyfile = workdir / 'ssh' / SSH_KEY_FILE
+
+            async def connect():
+                return await asyncssh.connect(
+                    addr, username='root', port=port, known_hosts=None,
+                    client_keys=[str(keyfile)])
 
             # 100 retries
-            for i in range(100):
+            for _ in range(100):
                 try:
-                    self.conn = await conn()
+                    self.conn = await connect()
+                except (asyncssh.misc.ConnectionLost, ConnectionResetError,
+                        OSError):
+                    await asyncio.sleep(1)
+                else:
                     return self.conn
-                except asyncssh.misc.ConnectionLost:
-                    await asyncio.sleep(1)
-                except ConnectionResetError:
-                    await asyncio.sleep(1)
-                except OSError:
-                    await asyncio.sleep(1)
 
-            self.conn = await conn()
+            self.conn = await connect()
             return self.conn
 
         async def __aexit__(self, type, value, traceback):
             self.conn.close()
 
 
-def run(cmd):
-    res = subprocess.run(cmd, shell=True, capture_output=True, text=True)
+def find_program(name):
+    path = shutil.which(name)
+    if path is None:
+        raise FileNotFoundError(name)
+    return path
+
+
+def run(args):
+    res = subprocess.run(  # noqa: S603
+        args, capture_output=True, text=True, check=False)
     if res.returncode != 0:
-        raise Exception(f'command failed: {cmd}\n{res.stdout}{res.stderr}')
+        cmd = ' '.join(str(arg) for arg in args)
+        msg = f'command failed: {cmd}\n{res.stdout}{res.stderr}'
+        raise Exception(msg)
+    return res.stdout
 
 stdout_buffers = {}
 processes = {}
 masters = {}
-workdir = "./"
+workdir = Path('.')
 
 async def gen_qemu_call(image, node):
 
-    imgdir = os.path.join(workdir, 'images')
-    if not os.path.exists(imgdir):
-        os.mkdir(imgdir)
+    imgdir = workdir / 'images'
+    imgdir.mkdir(exist_ok=True)
 
-    imgfile = os.path.join(imgdir, f'{node.id:02x}.img')
+    imgfile = imgdir / f'{node.id:02x}.img'
     shutil.copyfile(image, imgfile)
 
-    # TODO: machine identifier
     host_id = HOST_ID
     nat_mac = f'52:54:{host_id:02x}:{node.id:02x}:34:01'
     client_mac = f'52:54:{host_id:02x}:{node.id:02x}:34:02'
@@ -275,11 +289,6 @@ async def gen_qemu_call(image, node):
     mesh_id = 1
 
     eth_driver = 'rtl8139'
-    # eth_driver = 'e1000'
-    # eth_driver = 'pcnet' # driver is buggy
-    # eth_driver = 'vmxnet3' # no driver in gluon
-    # eth_driver = 'ne2k_pci' # driver seems buggy
-    # eth_driver = 'virtio-net-pci'
 
     for _, _, conn_type, port in node.mesh_links:
         if conn_type not in ['listen', 'connect']:
@@ -291,11 +300,12 @@ async def gen_qemu_call(image, node):
                 ' do sleep 1; done;')
 
         mesh_ifaces += [
-            '-device', (f'{eth_driver},addr=0x{10 + mesh_id:02x},'
-                f'netdev=mynet{mesh_id},id=m_nic{mesh_id},'
-                f'mac=52:54:{host_id:02x}:{node.id:02x}:{10 + mesh_id:02x}'),
+            '-device',
+            (f'{eth_driver},addr=0x{10 + mesh_id:02x},'
+             f'netdev=mynet{mesh_id},id=m_nic{mesh_id},'
+             f'mac=52:54:{host_id:02x}:{node.id:02x}:{10 + mesh_id:02x}'),
             '-netdev',
-            f'socket,id=mynet{mesh_id},{conn_type}=127.0.0.1:{port}'
+            f'socket,id=mynet{mesh_id},{conn_type}=127.0.0.1:{port}',
         ]
 
         mesh_id += 1
@@ -304,24 +314,24 @@ async def gen_qemu_call(image, node):
     ssh_port_configured = SSH_PORT_BASE + 100 + node.id
 
     wan_netdev = ('user,id=hn1,hostfwd=tcp:127.0.0.1:'
-        f'{ssh_port_configured}-10.0.2.15:22')
+                  f'{ssh_port_configured}-10.0.2.15:22')
 
     if node.client_tap:
         client_netdev = (f'tap,id=hn2,script=no,downscript=no,'
-            f'ifname={node.if_client}')
+                         f'ifname={node.if_client}')
     else:
         # in config mode, the device is used for configuration with net 192.168.1.0/24
         client_netdev = ('user,id=hn2,hostfwd=tcp:127.0.0.1:'
-            f'{ssh_port}-192.168.1.1:22,net=192.168.1.15/24')
+                         f'{ssh_port}-192.168.1.1:22,net=192.168.1.15/24')
 
     call = ['-nographic',
             '-m', '256',
-#            '-no-hpet',
-#            '-cpu', 'host',
             '-netdev', wan_netdev,
-            '-device', eth_driver + ',addr=0x06,netdev=hn1,id=nic1,mac=' + nat_mac,
+            '-device', (f'{eth_driver},addr=0x06,netdev=hn1,id=nic1,'
+                        f'mac={nat_mac}'),
             '-netdev', client_netdev,
-            '-device', eth_driver + ',addr=0x05,netdev=hn2,id=nic2,mac=' + client_mac]
+            '-device', (f'{eth_driver},addr=0x05,netdev=hn2,id=nic2,'
+                        f'mac={client_mac}')]
 
     accel = os.environ.get('GLUON_QEMU_ACCEL')
     if accel:
@@ -336,19 +346,22 @@ async def gen_qemu_call(image, node):
     if bios:
         call += ['-bios', bios]
 
-    # '-d', 'guest_errors', '-d', 'cpu_reset', '-gdb', 'tcp::' + str(3000 + node.id),
-    args = ['qemu-system-x86_64',
-            '-drive', 'format=raw,file=' + imgfile] + call + mesh_ifaces
+    args = [
+        find_program('qemu-system-x86_64'),
+        '-drive', f'format=raw,file={imgfile}',
+        *call,
+        *mesh_ifaces,
+    ]
 
     master, slave = os.openpty()
-    ptydir = os.path.join(workdir, 'ptys')
-    if not os.path.exists(ptydir):
-        os.mkdir(ptydir)
-    pty_path = os.path.join(ptydir, f'node{node.id}')
-    if os.path.islink(pty_path):
-        os.remove(pty_path)
-    os.symlink(os.ttyname(slave), pty_path)
-    process = asyncio.create_subprocess_exec(*args, stdout=subprocess.PIPE, stdin=master)
+    ptydir = workdir / 'ptys'
+    ptydir.mkdir(exist_ok=True)
+    pty_path = ptydir / f'node{node.id}'
+    if pty_path.is_symlink():
+        pty_path.unlink()
+    pty_path.symlink_to(os.ttyname(slave))
+    process = asyncio.create_subprocess_exec(
+        *args, stdout=subprocess.PIPE, stdin=master)
     masters[node.id] = master
 
     p = await process
@@ -373,19 +386,19 @@ async def set_mesh_devs(p, devs):
     await ssh_call(p, 'uci commit gluon')
 
 async def add_ssh_key(p):
-    keyfile = os.path.join(workdir, 'ssh', SSH_PUBKEY_FILE)
-    with open(keyfile) as f:
-        content = f.read()
-        await ssh_call(p, 'cat >> /etc/dropbear/authorized_keys <<EOF\n' + content)
+    keyfile = workdir / 'ssh' / SSH_PUBKEY_FILE
+    content = keyfile.read_text()
+    await ssh_call(p, 'cat >> /etc/dropbear/authorized_keys <<EOF\n' + content)
 
 async def wait_bash_cmd(cmd, timeout=60):
-    proc = await asyncio.create_subprocess_exec(shutil.which("bash"), '-c', cmd)
+    proc = await asyncio.create_subprocess_exec(
+        find_program('bash'), '-c', cmd)
     try:
         status = await asyncio.wait_for(proc.wait(), timeout)
     except TimeoutError:
         proc.kill()
         await proc.wait()
-        raise TimeoutError('timed out waiting for: ' + cmd)
+        raise TimeoutError('timed out waiting for: ' + cmd) from None
     if status != 0:
         raise Exception(f'shell command failed ({status}): {cmd}')
 
@@ -395,15 +408,16 @@ async def configure_client_if(node):
 
     dbg(f'waiting for iface {ifname} to appear')
 
+    ip = find_program('ip')
     await wait_bash_cmd(
-        f'while ! ip link show dev {ifname} &>/dev/null;'
-        ' do sleep 1; done;')
+        f'while ! {shlex.quote(ip)} link show dev {shlex.quote(ifname)}'
+        ' &>/dev/null; do sleep 1; done;')
 
     host_id = HOST_ID
     # set mac of client tap iface on host system
     client_iface_mac = f'aa:54:{host_id:02x}:{node.id:02x}:34:02'
-    run(f'ip link set {ifname} address {client_iface_mac}')
-    run(f'ip link set {ifname} up')
+    run([ip, 'link', 'set', ifname, 'address', client_iface_mac])
+    run([ip, 'link', 'set', ifname, 'up'])
     dbg(f'iface {ifname} appeared')
 
 async def configure_node(initial_time, node):
@@ -448,21 +462,17 @@ async def read_to_buffer(node):
     master = masters[node.id]
     stdout_buffers[node.id] = b""
 
-    logdir = os.path.join(workdir, 'logs')
-    if not os.path.exists(logdir):
-        os.mkdir(logdir)
+    logdir = workdir / 'logs'
+    logdir.mkdir(exist_ok=True)
 
-    with open(os.path.join(logdir, node.hostname + '.log'), 'wb') as f1:
+    with (logdir / f'{node.hostname}.log').open('wb') as f1:
         while True:
             b = await process.stdout.read(1024)
             if not b:
                 break
             stdout_buffers[node.id] += b
-            try:
+            with contextlib.suppress(BlockingIOError):
                 os.write(master, b)
-            except BlockingIOError:
-                # ignore the blocking error, when slave side is not opened
-                pass
             f1.write(b)
             f1.flush()
 
@@ -472,12 +482,13 @@ async def wait_for(node, b, timeout=180):
     deadline = time.monotonic() + timeout
     while stdout_buffers.get(i) is None:
         if time.monotonic() >= deadline:
-            raise TimeoutError('timed out waiting for console data on '
-                + node.hostname)
+            raise TimeoutError(
+                'timed out waiting for console data on ' + node.hostname)
         await asyncio.sleep(0.01)
     while needle not in stdout_buffers[i]:
         if time.monotonic() >= deadline:
-            raise TimeoutError(f'timed out waiting for {b!r} on {node.hostname}')
+            raise TimeoutError(
+                f'timed out waiting for {b!r} on {node.hostname}')
         await asyncio.sleep(0.05)
 
 async def add_hosts(p):
@@ -502,10 +513,10 @@ async def config_node(initial_time, node, ssh_conn):
 
     p = ssh_conn
 
-    mesh_ifaces = list(map(itemgetter(0), node.mesh_links))
+    mesh_ifaces = [ifname for ifname, *_ in node.mesh_links]
 
     await set_mesh_devs(p, mesh_ifaces)
-    await ssh_call(p, 'pretty-hostname ' + node.hostname)
+    await ssh_call(p, f'pretty-hostname {node.hostname}')
     await add_ssh_key(p)
 
     # do uci configs
@@ -517,21 +528,24 @@ async def config_node(initial_time, node, ssh_conn):
     # apply interface roles, domain and uci changes
     await ssh_call(p, "gluon-reconfigure")
 
-    prefix = (await ssh_call(p, 'gluon-show-site | jsonfilter -e @.prefix6')).strip()
+    prefix = (await ssh_call(
+        p, 'gluon-show-site | jsonfilter -e @.prefix6')).strip()
     prefix = ipaddress.ip_network(prefix)
 
     mac = (await ssh_call(p, 'uci get network.client.macaddr')).strip()
     node.addresses.append(mac_to_ip6(mac, prefix))
 
     # reboot to operational mode
-    await ssh_call(p, 'uci set gluon-setup-mode.@setup_mode[0].configured=\'1\'')
+    await ssh_call(
+        p, 'uci set gluon-setup-mode.@setup_mode[0].configured=\'1\'')
     await ssh_call(p, 'uci commit gluon-setup-mode')
     await ssh_call(p, 'reboot')
 
     await wait_for(node, 'reboot: Restarting system')
     dbg('leaving config mode (reboot)')
     # flush buffer
-    stdout_buffers[node.id] = b''.join(stdout_buffers[node.id].split(b'reboot: Restarting system')[1:])
+    stdout_buffers[node.id] = b''.join(
+        stdout_buffers[node.id].split(b'reboot: Restarting system')[1:])
     await wait_for(node, 'Please press Enter to activate this console.')
     dbg('console appeared (again)')
 
@@ -543,9 +557,10 @@ config_tasks = []
 args = None
 
 def mac_to_ip6(mac, net):
-    mac = list(map(lambda x: int(x, 16), mac.split(':')))
+    mac_bytes = [int(x, 16) for x in mac.split(':')]
     x = list(next(net.hosts()).packed)
-    x[8:] = [mac[0] ^ 0x02] + mac[1:3] + [0xff, 0xfe] + mac[3:]
+    x[8:] = [mac_bytes[0] ^ 0x02, *mac_bytes[1:3], 0xff, 0xfe,
+             *mac_bytes[3:]]
     return ipaddress.ip_address(bytes(x))
 
 def start():
@@ -560,26 +575,29 @@ def start():
     global args
     parser = argparse.ArgumentParser()
     parser.add_argument("--run-forever", help="", action="store_true")
-    parser.add_argument("--run-tests-on-existing-instance", help="", action="store_true")
+    parser.add_argument(
+        "--run-tests-on-existing-instance", help="", action="store_true")
     parser.add_argument("--use-tmp-workdir", help="", action="store_true")
     args = parser.parse_args()
 
     if args.use_tmp_workdir:
-        workdir = os.path.join('/tmp', f'gluon-qemu-testlab-{SLOT}')
-        os.makedirs(workdir, exist_ok=True)
+        workdir = (Path(tempfile.gettempdir())
+                   / f'gluon-qemu-testlab-{SLOT}')
+        workdir.mkdir(parents=True, exist_ok=True)
 
-    sshdir = os.path.join(workdir, 'ssh')
-    if not os.path.exists(sshdir):
-        os.mkdir(sshdir)
+    sshdir = workdir / 'ssh'
+    sshdir.mkdir(exist_ok=True)
 
-    key_path = os.path.join(sshdir, SSH_KEY_FILE)
-    pub_path = os.path.join(sshdir, SSH_PUBKEY_FILE)
-    if not os.path.exists(key_path):
-        if os.path.exists(pub_path):
-            os.unlink(pub_path)
-        run(f'ssh-keygen -t ed25519 -f {shlex.quote(key_path)} -N ""')
-    elif not os.path.exists(pub_path):
-        run(f'ssh-keygen -y -f {shlex.quote(key_path)} > {shlex.quote(pub_path)}')
+    key_path = sshdir / SSH_KEY_FILE
+    pub_path = sshdir / SSH_PUBKEY_FILE
+    ssh_keygen = find_program('ssh-keygen')
+    if not key_path.exists():
+        pub_path.unlink(missing_ok=True)
+        run([ssh_keygen, '-t', 'ed25519',
+             '-f', str(key_path), '-N', ''])
+    elif not pub_path.exists():
+        pub_path.write_text(run(
+            [ssh_keygen, '-y', '-f', str(key_path)]))
 
     global loop
     loop = asyncio.new_event_loop()
@@ -629,22 +647,17 @@ def start():
 def discard_artifacts():
     """Remove generated image copies, SSH keys and console symlinks.
     The logs and tracked placeholders stay."""
-    imagedir = os.path.join(workdir, 'images')
-    if os.path.isdir(imagedir):
-        for name in os.listdir(imagedir):
-            if name.endswith('.img'):
-                os.unlink(os.path.join(imagedir, name))
+    imagedir = workdir / 'images'
+    if imagedir.is_dir():
+        for path in imagedir.glob('*.img'):
+            path.unlink(missing_ok=True)
     for name in (SSH_KEY_FILE, SSH_PUBKEY_FILE):
-        try:
-            os.unlink(os.path.join(workdir, 'ssh', name))
-        except FileNotFoundError:
-            pass
-    ptydir = os.path.join(workdir, 'ptys')
-    if os.path.isdir(ptydir):
-        for name in os.listdir(ptydir):
-            path = os.path.join(ptydir, name)
-            if name.startswith('node') and os.path.islink(path):
-                os.unlink(path)
+        (workdir / 'ssh' / name).unlink(missing_ok=True)
+    ptydir = workdir / 'ptys'
+    if ptydir.is_dir():
+        for path in ptydir.glob('node*'):
+            if path.is_symlink():
+                path.unlink(missing_ok=True)
 
 def finish():
     """Shut the nodes down. With ``--run-forever`` they stay up for

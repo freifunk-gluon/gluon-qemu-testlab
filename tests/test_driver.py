@@ -1,10 +1,8 @@
-import os
 import pathlib
 import tempfile
 import unittest
 
-import gluon_qemu_testlab.pynet as pynet
-from gluon_qemu_testlab import mesh
+from gluon_qemu_testlab import mesh, pynet
 from gluon_qemu_testlab.pynet import Node, connect, retry
 
 
@@ -50,7 +48,7 @@ class DriverTest(unittest.TestCase):
         self.reset_nodes()
         nodes = mesh.chain(3)
         self.assertEqual([n.hostname for n in nodes],
-            ['node1', 'node2', 'node3'])
+                         ['node1', 'node2', 'node3'])
 
         self.reset_nodes()
         Node.max_id = 99
@@ -66,27 +64,27 @@ class DriverTest(unittest.TestCase):
 
     def test_discard_artifacts_keeps_placeholders(self):
         with tempfile.TemporaryDirectory() as workdir:
-            pynet.workdir = workdir
+            root = pathlib.Path(workdir)
+            pynet.workdir = root
             for sub in ('images', 'ssh', 'ptys', 'logs'):
-                os.makedirs(os.path.join(workdir, sub))
+                (root / sub).mkdir()
             for rel in ('images/.keep', 'images/01.img', 'ssh/.keep',
-                    'ssh/id_ed25519.key', 'ssh/id_ed25519.key.pub',
-                    'ptys/.keep', 'logs/node1.log'):
-                pathlib.Path(workdir, rel).touch()
-            pathlib.Path(workdir, 'ssh', 'node1.sh').symlink_to('../scripts/ssh.sh')
-            pathlib.Path(workdir, 'ptys', 'node1').symlink_to('/dev/null')
+                        'ssh/id_ed25519.key', 'ssh/id_ed25519.key.pub',
+                        'ptys/.keep', 'logs/node1.log'):
+                (root / rel).touch()
+            (root / 'ssh' / 'node1.sh').symlink_to('../scripts/ssh.sh')
+            (root / 'ptys' / 'node1').symlink_to('/dev/null')
 
             pynet.discard_artifacts()
 
             for rel in ('images/.keep', 'ssh/.keep', 'ptys/.keep',
-                    'logs/node1.log'):
-                self.assertTrue(pathlib.Path(workdir, rel).exists(), rel)
-            self.assertTrue(
-                pathlib.Path(workdir, 'ssh', 'node1.sh').is_symlink())
+                        'logs/node1.log'):
+                self.assertTrue((root / rel).exists(), rel)
+            self.assertTrue((root / 'ssh' / 'node1.sh').is_symlink())
             for rel in ('images/01.img', 'ssh/id_ed25519.key',
-                    'ssh/id_ed25519.key.pub'):
-                self.assertFalse(pathlib.Path(workdir, rel).exists(), rel)
-            self.assertFalse(pathlib.Path(workdir, 'ptys', 'node1').is_symlink())
+                        'ssh/id_ed25519.key.pub'):
+                self.assertFalse((root / rel).exists(), rel)
+            self.assertFalse((root / 'ptys' / 'node1').is_symlink())
 
 
 class AsyncDriverTest(unittest.IsolatedAsyncioTestCase):
