@@ -47,3 +47,9 @@ packages = ["gluon_qemu_testlab"]
 [tool.setuptools.dynamic]
 version = { attr = "gluon_qemu_testlab.__version__" }
 
+[tool.ruff.lint]
+select = [
+    "E", "F", "W", "I", "UP", "B", "SIM", "C4", "PIE", "RET", "TRY",
+    "PERF", "RUF", "PL", "ASYNC", "ISC", "PTH", "ERA", "EXE", "S", "BLE",
+    "EM", "N801",
+]
