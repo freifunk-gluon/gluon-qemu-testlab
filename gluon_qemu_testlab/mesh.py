@@ -453,13 +453,17 @@ class Client:
         self._closed = False
 
         ip = find_program('ip')
-        self._host([ip, 'netns', 'del', self.netns], check=False)
-        self._host([ip, 'netns', 'add', self.netns])
-        self.run([ip, 'link', 'set', 'lo', 'up'])
         _clients.append(self)
-        for node in nodes:
-            if self._tap_exists(node):
-                self._attach(node)
+        try:
+            self._host([ip, 'netns', 'del', self.netns], check=False)
+            self._host([ip, 'netns', 'add', self.netns])
+            self.run([ip, 'link', 'set', 'lo', 'up'])
+            for node in nodes:
+                if self._tap_exists(node):
+                    self._attach(node)
+        except BaseException:
+            self.close()
+            raise
 
     def _host(self, args, check=True):
         res = subprocess.run(  # noqa: S603

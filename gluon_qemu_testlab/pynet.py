@@ -331,14 +331,17 @@ class Lab:
         self.stdout_buffers = {}
         self.processes = {}
         self.masters = {}
+        self.slaves = {}
         self.process_ready = {}
         self.bathost_entries = ''
         self.configured = False
         self.config_error = None
         self.config_done = None
         self.config_tasks = []
-        self.background_tasks = []
+        self.qemu_tasks = []
+        self.reader_tasks = []
         self.nodes = []
+        self.qemu = None
         self.max_id = 0
         self.max_port = MESH_PORT_BASE
         self.initial_time = time.time()
@@ -385,25 +388,40 @@ class Lab:
         self.config_error = None
         self.config_done = asyncio.Event()
         self.config_tasks = []
-        self.background_tasks = []
+        self.qemu_tasks = []
+        self.reader_tasks = []
         for node in self.nodes:
             self.process_ready[node.id] = asyncio.Event()
-            self.background_tasks.append(
+            self.qemu_tasks.append(
                 self.loop.create_task(self.gen_qemu_call(image, node)))
-            self.background_tasks.append(
+            self.reader_tasks.append(
                 self.loop.create_task(self.read_to_buffer(node)))
             self.config_tasks.append(
                 self.loop.create_task(self.configure_node(node)))
         self.configured = True
 
+    async def _wait_for_configuration(self):
+        config_tasks = set(self.config_tasks)
+        watched = set(self.config_tasks) | set(self.qemu_tasks) \
+            | set(self.reader_tasks)
+        while config_tasks:
+            done, watched = await asyncio.wait(
+                watched, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                config_tasks.discard(task)
+                task.result()
+
     def wait_for_configuration(self):
         try:
-            for config_task in self.config_tasks:
-                self.loop.run_until_complete(config_task)
+            self.loop.run_until_complete(self._wait_for_configuration())
         except BaseException:
-            for task in self.config_tasks:
+            tasks = [*self.config_tasks, *self.qemu_tasks, *self.reader_tasks]
+            for task in tasks:
                 if not task.done():
                     task.cancel()
+            if tasks:
+                self.loop.run_until_complete(
+                    asyncio.gather(*tasks, return_exceptions=True))
             raise
 
     def start(self):
@@ -414,6 +432,8 @@ class Lab:
             return self.loop
 
         self.args = self.parse_args()
+        if not self.args.run_tests_on_existing_instance:
+            self.qemu = find_program('qemu-system-x86_64')
         self.prepare_workdir()
         self.loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self.loop)
@@ -485,28 +505,51 @@ class Lab:
             *bios_args(),
         ]
         args = [
-            find_program('qemu-system-x86_64'),
+            self.qemu or find_program('qemu-system-x86_64'),
             '-drive', f'format=raw,file={imgfile}',
             *call,
             *build_mesh_ifaces(node, host_id, eth_driver),
         ]
         master, slave = os.openpty()
         pty_path = self.workdir / 'ptys' / f'node{node.id}'
-        if pty_path.is_symlink():
-            pty_path.unlink()
-        pty_path.symlink_to(os.ttyname(slave))
-        return args, master
+        try:
+            if pty_path.is_symlink():
+                pty_path.unlink()
+            pty_path.symlink_to(os.ttyname(slave))
+        except BaseException:
+            os.close(master)
+            os.close(slave)
+            raise
+        return args, master, slave
+
+    def close_pty(self, node_id):
+        for fds in (self.masters, self.slaves):
+            fd = fds.pop(node_id, None)
+            if fd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+
+    def terminate_node(self, node_id, process):
+        try:
+            process.terminate()
+        finally:
+            self.close_pty(node_id)
 
     async def gen_qemu_call(self, image_file, node):
         for port in mesh_connect_ports(node):
             await wait_bash_cmd(
                 f'while ! ss -tlp4n | grep ":{port}" &>/dev/null;'
                 ' do sleep 1; done;')
-        args, master = self.prepare_qemu(image_file, node)
+        args, master, slave = self.prepare_qemu(image_file, node)
         self.masters[node.id] = master
-        process = await asyncio.create_subprocess_exec(
-            *args, stdout=subprocess.PIPE, stdin=master)
-        atexit.register(process.terminate)
+        self.slaves[node.id] = slave
+        try:
+            process = await asyncio.create_subprocess_exec(
+                *args, stdout=subprocess.PIPE, stdin=master)
+        except BaseException:
+            self.close_pty(node.id)
+            raise
+        atexit.register(self.terminate_node, node.id, process)
         self.processes[node.id] = process
         self.process_ready[node.id].set()
 

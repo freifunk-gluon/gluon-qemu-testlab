@@ -1,6 +1,11 @@
+import asyncio
+import os
 import pathlib
+import subprocess
 import tempfile
+import types
 import unittest
+from unittest import mock
 
 from gluon_qemu_testlab import mesh, pynet
 from gluon_qemu_testlab.pynet import Node, connect, retry
@@ -10,6 +15,74 @@ class DriverTest(unittest.TestCase):
 
     def setUp(self):
         self.lab = pynet.Lab()
+
+    def test_start_resolves_qemu_before_launch(self):
+        lab = pynet.Lab()
+        lab.prepare_workdir = lambda: None
+        lab.parse_args = lambda: types.SimpleNamespace(
+            use_tmp_workdir=False,
+            run_tests_on_existing_instance=False,
+            run_forever=False,
+        )
+
+        def fake_find(name):
+            raise pynet.ProgramNotFoundError(name)
+
+        with (
+            mock.patch.object(pynet, 'find_program', side_effect=fake_find),
+            self.assertRaises(pynet.ProgramNotFoundError),
+        ):
+            lab.start()
+        self.assertEqual(lab.config_tasks, [])
+        self.assertEqual(lab.qemu_tasks, [])
+        self.assertEqual(lab.reader_tasks, [])
+
+    def test_background_failure_cancels_configuration(self):
+        lab = pynet.Lab()
+        lab.loop = asyncio.new_event_loop()
+        lab.config_done = asyncio.Event()
+
+        async def fail():
+            await asyncio.sleep(0)
+            program = 'qemu-system-x86_64'
+            raise pynet.ProgramNotFoundError(program)
+
+        async def wait_forever():
+            await lab.config_done.wait()
+
+        lab.config_tasks = [lab.loop.create_task(wait_forever())]
+        lab.qemu_tasks = [lab.loop.create_task(fail())]
+        lab.reader_tasks = [lab.loop.create_task(wait_forever())]
+        try:
+            with self.assertRaises(pynet.ProgramNotFoundError):
+                lab.wait_for_configuration()
+            for task in (*lab.config_tasks, *lab.reader_tasks):
+                self.assertTrue(task.cancelled())
+        finally:
+            lab.loop.close()
+
+    def test_terminate_node_closes_pty_fds(self):
+        lab = pynet.Lab()
+        master, slave = os.pipe()
+        lab.masters[1] = master
+        lab.slaves[1] = slave
+
+        class FakeProcess:
+            terminated = False
+
+            def terminate(self):
+                os.fstat(master)
+                os.fstat(slave)
+                self.terminated = True
+
+        process = FakeProcess()
+        lab.terminate_node(1, process)
+        self.assertTrue(process.terminated)
+        for fd in (master, slave):
+            with self.assertRaises(OSError):
+                os.fstat(fd)
+        self.assertNotIn(1, lab.masters)
+        self.assertNotIn(1, lab.slaves)
 
     def test_uci_quoting_and_secret_validation(self):
         node = Node(lab=self.lab)
@@ -75,7 +148,60 @@ class DriverTest(unittest.TestCase):
             self.assertFalse((root / 'ptys' / 'node1').is_symlink())
 
 
+class MeshClientTest(unittest.TestCase):
+
+    def test_client_init_cleans_namespace_after_failure(self):
+        old_count = mesh.Client._count
+        old_clients = list(mesh._clients)
+        calls = []
+
+        def fake_run(args, **kwargs):
+            calls.append(args)
+            failed = 'lo' in args
+            return subprocess.CompletedProcess(
+                args, 1 if failed else 0, '', 'fail' if failed else '')
+
+        try:
+            with (
+                mock.patch.object(mesh, 'find_program',
+                                  return_value='/sbin/ip'),
+                mock.patch.object(mesh.subprocess, 'run',
+                                  side_effect=fake_run),
+                self.assertRaises(pynet.CommandError),
+            ):
+                mesh.Client()
+        finally:
+            mesh.Client._count = old_count
+            mesh._clients[:] = old_clients
+        self.assertEqual(calls[1][:3], ['/sbin/ip', 'netns', 'add'])
+        self.assertIn('lo', calls[-2])
+        self.assertEqual(calls[-1][:3], ['/sbin/ip', 'netns', 'del'])
+
+
 class AsyncDriverTest(unittest.IsolatedAsyncioTestCase):
+
+    async def test_qemu_spawn_failure_closes_pty(self):
+        lab = pynet.Lab()
+        node = Node(lab=lab)
+        master, slave = os.pipe()
+        lab.prepare_qemu = lambda image_file, n: (
+            ['fake-qemu'], master, slave)
+
+        async def fake_spawn(*args, **kwargs):
+            message = 'spawn failed'
+            raise OSError(message)
+
+        with (
+            mock.patch.object(pynet.asyncio, 'create_subprocess_exec',
+                              new=fake_spawn),
+            self.assertRaises(OSError),
+        ):
+            await lab.gen_qemu_call('image.img', node)
+        for fd in (master, slave):
+            with self.assertRaises(OSError):
+                os.fstat(fd)
+        self.assertNotIn(node.id, lab.masters)
+        self.assertNotIn(node.id, lab.slaves)
 
     async def test_wait_bash_cmd_checks_status_and_timeout(self):
         with self.assertRaises(pynet.CommandError) as cm:
