@@ -6,13 +6,28 @@ protocol the rig knows. Only batman-adv is wired up; another protocol
 plugs into the tables and branches below.
 """
 
+import atexit
 import os
 import shlex
 import subprocess
 import sys
+import tempfile
 import time
+from itertools import pairwise
 
 from .pynet import SLOT, Node, connect
+
+__all__ = [
+    'PROTOCOLS', 'CONVERGENCE_TIMEOUT',
+    'pair', 'chain', 'full_mesh',
+    'proto', 'wait_neighbours', 'node_addr', 'wait_connected',
+    'wait_all_connected', 'ping',
+    'V4_TARGET', 'V6_TARGET', 'DNS_NAME', 'wait_uplink', 'uplink_routable',
+    'reaches_internet', 'resolves_dns', 'as_mesh_vpn',
+    'respondd_dev', 'RESPONDD_MAXDELAY', 'respondd_query',
+    'send_from', 'capture_while', 'mesh_dev', 'mesh_tx', 'flood_multicast',
+    'dump_firewall', 'attach_client', 'Client',
+]
 
 #: Routing protocols the rig knows how to drive.
 PROTOCOLS = ('batman-adv',)
@@ -39,7 +54,7 @@ def pair():
 def chain(n):
     """n nodes connected in a line: 1 - 2 - ... - n."""
     nodes = [Node() for _ in range(n)]
-    for x, y in zip(nodes, nodes[1:]):
+    for x, y in pairwise(nodes):
         connect(x, y)
     return nodes
 
@@ -73,9 +88,9 @@ def proto(node):
 def wait_neighbours(node, count):
     """Wait until the routing protocol on node sees >= count neighbours."""
     cmds = {
-        'batman-adv': '[ "$(batctl n -H | grep -c .)" -ge {} ]',
+        'batman-adv': f'[ "$(batctl n -H | grep -c .)" -ge {count} ]',
     }
-    node.wait_until_succeeds(cmds[proto(node)].format(count))
+    node.wait_until_succeeds(cmds[proto(node)])
 
 
 def node_addr(node):
@@ -93,7 +108,7 @@ def wait_connected(frm, to):
     timeout = CONVERGENCE_TIMEOUT[p]
     if p == 'batman-adv':
         mac = to.succeed('cat /sys/class/net/primary0/address')
-        frm.wait_until_succeeds("batctl o -H | grep -q '{}'".format(mac), timeout)
+        frm.wait_until_succeeds(f"batctl o -H | grep -q '{mac}'", timeout)
     else:
         raise Exception('no route check known for ' + p)
 
@@ -109,7 +124,7 @@ def wait_all_connected(nodes):
 def ping(frm, to, count=5):
     """Ping one node from another over the mesh, retrying until it
     works or the protocol's convergence budget runs out."""
-    frm.wait_until_succeeds('ping -c {} {}'.format(count, node_addr(to)),
+    frm.wait_until_succeeds(f'ping -c {count} {node_addr(to)}',
                             CONVERGENCE_TIMEOUT[proto(frm)])
 
 
@@ -156,13 +171,13 @@ def uplink_routable(node, family=6):
 def reaches_internet(node, family=6, target=None):
     """True if the node can reach the given address off-mesh."""
     target = target or (V4_TARGET if family == 4 else V6_TARGET)
-    status, _ = node.execute('ping -{} -c 3 -W 5 {}'.format(family, target))
+    status, _ = node.execute(f'ping -{family} -c 3 -W 5 {target}')
     return status == 0
 
 
 def resolves_dns(node, name=None):
     """True if the node's own resolver answers for a name."""
-    status, _ = node.execute('nslookup {} >/dev/null'.format(name or DNS_NAME))
+    status, _ = node.execute(f'nslookup {name or DNS_NAME} >/dev/null')
     return status == 0
 
 
@@ -171,8 +186,8 @@ def as_mesh_vpn(cmd):
     is redirected to gluon-wan-dnsmasq. The node has no su or setpriv,
     but start-stop-daemon can change the group."""
     program, _, arguments = cmd.partition(' ')
-    return ('start-stop-daemon -S -c :gluon-mesh-vpn -x "$(which {})" -- {}'
-            .format(program, arguments))
+    return ('start-stop-daemon -S -c :gluon-mesh-vpn '
+            f'-x "$(which {program})" -- {arguments}')
 
 
 # --- respondd ---
@@ -196,8 +211,8 @@ def respondd_query(
         dev, request='nodeinfo', count=2, timeout=RESPONDD_MAXDELAY + 5):
     """Command querying the mesh-wide respondd group ff05::2:1001;
     ff02::2:1001 on the mesh devices only reaches direct neighbours."""
-    return ('gluon-neighbour-info -d ff05::2:1001 -p 1001 -r {} -i {} -c {}'
-            ' -t {}'.format(request, dev, count, timeout))
+    return (f'gluon-neighbour-info -d ff05::2:1001 -p 1001 -r {request}'
+            f' -i {dev} -c {count} -t {timeout}')
 
 
 # --- firewall ---
@@ -207,33 +222,35 @@ def send_from(client, scapy_expr):
     with scapy.all imported and IFACE bound to the client's interface,
     under sys.executable: 'python3' may lack scapy under sudo or outside
     a virtualenv."""
-    prog = ('from scapy.all import *\nIFACE={!r}\n{}\n'
-            .format(client.at.if_client, scapy_expr))
-    return client._ns('{} -c {}'.format(
-        shlex.quote(sys.executable), shlex.quote(prog)))
+    prog = (f'from scapy.all import *\nIFACE={client.at.if_client!r}\n'
+            f'{scapy_expr}\n')
+    return client._ns(f'{shlex.quote(sys.executable)} -c {shlex.quote(prog)}')
 
 
 def capture_while(client, pcap_filter, action, seconds=4):
     """Capture on a client's interface while action() runs, and return
     the number of matching packets that arrived."""
-    pcap = '/tmp/{}.pcap'.format(client.netns)
-    subprocess.run('rm -f ' + pcap, shell=True, check=False)
-    tcpdump = subprocess.Popen(
-        ['ip', 'netns', 'exec', client.netns, 'tcpdump', '-p', '-U',
-            '-i', client.at.if_client, '-w', pcap, pcap_filter],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    try:
-        time.sleep(1.5)  # let tcpdump attach before anything is sent
-        action()
-        time.sleep(seconds)
-    finally:
-        tcpdump.terminate()
-        tcpdump.wait()
-
-    out = subprocess.run(
-        ['tcpdump', '-nn', '-r', pcap], capture_output=True, text=True,
-        check=False).stdout
-    return len([line for line in out.splitlines() if line.strip()])
+    with tempfile.TemporaryDirectory(prefix='gluon-qemu-pcap-') as tmpdir:
+        pcap = os.path.join(tmpdir, 'capture.pcap')
+        tcpdump = subprocess.Popen(
+            ['ip', 'netns', 'exec', client.netns, 'tcpdump', '-p', '-U',
+                '-i', client.at.if_client, '-w', pcap, pcap_filter],
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        try:
+            time.sleep(1.5)  # let tcpdump attach before anything is sent
+            action()
+            time.sleep(seconds)
+        finally:
+            tcpdump.terminate()
+            _, err = tcpdump.communicate()
+        if tcpdump.returncode not in (0, -15):
+            raise Exception(f'tcpdump failed ({tcpdump.returncode}): '
+                + err.decode(errors='replace'))
+        res = subprocess.run(
+            ['tcpdump', '-nn', '-r', pcap], capture_output=True, text=True)
+        if res.returncode != 0:
+            raise Exception('tcpdump failed to read capture: ' + res.stderr)
+        return len([line for line in res.stdout.splitlines() if line.strip()])
 
 
 def mesh_dev(node):
@@ -253,9 +270,10 @@ def mesh_tx(node, dev=None):
     tx_packets plus tx_dropped, since batman-adv drops multicast nobody
     joined, which says nothing about the firewall. Together they move
     for exactly the frames the bridge firewall let out."""
+    dev = dev or mesh_dev(node)
     _, out = node.execute(
-        'cd /sys/class/net/{}/statistics && cat tx_packets tx_dropped'
-        .format(dev or mesh_dev(node)))
+        f'cd /sys/class/net/{dev}/statistics'
+        ' && cat tx_packets tx_dropped')
     return sum(int(v) for v in out.split())
 
 
@@ -282,7 +300,7 @@ def dump_firewall(node):
     ):
         _, out = node.execute(cmd)
         if out.strip():
-            parts.append('### {}\n{}'.format(label, out))
+            parts.append(f'### {label}\n{out}')
     dump = '\n'.join(parts)
     node.dbg('firewall dump:\n' + dump)
     return dump
@@ -301,9 +319,11 @@ def attach_client(node):
 class Client:
     """A simulated client in its own network namespace.
 
-    Takes the client taps of the given nodes; move_to(node) brings the
-    client (one MAC, one SLAAC address) up behind that node, like a
-    device roaming through the mesh.
+    move_to(node) brings the client (one MAC, one SLAAC address) up
+    behind that node, like a device roaming through the mesh. The node
+    taps exist only after start(); nodes passed to the constructor are
+    attached as soon as their taps are available, and move_to(node)
+    raises if called before start().
     """
 
     _count = 0
@@ -312,44 +332,64 @@ class Client:
         Client._count += 1
         # Carries the slot like the client tap; the cleanup below would
         # otherwise delete a parallel run's namespace.
-        self.netns = 'testclient%d_%d' % (SLOT, Client._count)
-        self.mac = '02:00:00:00:%02x:01' % Client._count
+        self.netns = f'testclient{SLOT}_{Client._count}'
+        self.mac = f'02:00:00:00:{Client._count:02x}:01'
         self.at = None
+        self._attached = set()
+        self._closed = False
 
         self._host('ip netns del ' + self.netns, check=False)
         self._host('ip netns add ' + self.netns)
         self._ns('ip link set lo up')
+        _clients.append(self)
         for node in nodes:
-            self._host('ip link set {} netns {}'.format(node.if_client, self.netns))
+            if self._tap_exists(node):
+                self._attach(node)
 
     def _host(self, cmd, check=True):
         res = subprocess.run(
             cmd, shell=True, capture_output=True, text=True)
         if check and res.returncode != 0:
             # CalledProcessError hides captured stderr; include it
-            raise Exception('host command failed: {}\n{}{}'.format(
-                cmd, res.stdout, res.stderr))
+            raise Exception(f'host command failed: {cmd}\n{res.stdout}{res.stderr}')
         return res.stdout
 
     def _ns(self, cmd, check=True):
-        return self._host('ip netns exec {} {}'.format(self.netns, cmd), check=check)
+        return self._host(f'ip netns exec {self.netns} {cmd}', check=check)
+
+    def _tap_exists(self, node):
+        res = subprocess.run(
+            ['ip', 'link', 'show', 'dev', node.if_client],
+            capture_output=True, text=True)
+        return res.returncode == 0
+
+    def _attach(self, node):
+        if node in self._attached:
+            return
+        if not self._tap_exists(node):
+            raise Exception(
+                f'client tap {node.if_client} does not exist; call start() before '
+                'Client.move_to()')
+        self._host(f'ip link set {node.if_client} netns {self.netns}')
+        self._attached.add(node)
 
     def move_to(self, node):
         """Bring the client up behind a node, keeping its MAC and
         address, which makes the move a roam."""
         if self.at is not None:
             self._ns('ip -6 addr flush dev ' + self.at.if_client)
-            self._ns('ip link set {} down'.format(self.at.if_client))
+            self._ns(f'ip link set {self.at.if_client} down')
 
+        self._attach(node)
         tap = node.if_client
-        self._ns('ip link set {} address {} down'.format(tap, self.mac))
-        self._ns('ip link set {} up'.format(tap))
+        self._ns(f'ip link set {tap} address {self.mac} down')
+        self._ns(f'ip link set {tap} up')
         self.at = node
 
     def wait_addr(self, timeout=60):
         """Wait for the SLAAC address on the current node's tap."""
         for _ in range(timeout):
-            out = self._ns('ip -6 addr show dev {} scope global'.format(self.at.if_client))
+            out = self._ns(f'ip -6 addr show dev {self.at.if_client} scope global')
             for line in out.split('\n'):
                 line = line.strip()
                 if line.startswith('inet6 ') and 'tentative' not in line:
@@ -360,3 +400,19 @@ class Client:
     def succeed(self, cmd):
         """Run a command in the client's network namespace."""
         return self._ns(cmd)
+
+    def close(self):
+        """Delete the client's network namespace."""
+        if self._closed:
+            return
+        self._closed = True
+        self._host('ip netns del ' + self.netns, check=False)
+
+
+_clients = []
+
+
+@atexit.register
+def _close_clients():
+    for client in _clients:
+        client.close()

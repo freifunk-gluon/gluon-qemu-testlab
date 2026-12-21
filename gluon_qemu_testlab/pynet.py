@@ -1,26 +1,15 @@
-#!/usr/bin/env python3
-
 import os
-import sys
 import time
 import atexit
 import shutil
+import shlex
 import asyncio
-import socket
 import argparse
 import asyncssh
 import ipaddress
 import subprocess
 from operator import itemgetter
 
-
-#import logging
-#
-#logging.basicConfig(
-#    level=logging.DEBUG,
-#    format='%(levelname)7s: %(message)s',
-#    stream=sys.stderr,
-#)
 
 image = os.environ.get('GLUON_IMAGE', 'image.img')
 
@@ -29,13 +18,16 @@ image = os.environ.get('GLUON_IMAGE', 'image.img')
 SLOT = int(os.environ.get('PYNET_SLOT', '0'))
 if not 0 <= SLOT <= 7:
     raise ValueError('PYNET_SLOT must be 0..7')
+# A slot supports at most 99 nodes and 499 mesh links.
 MESH_PORT_BASE = 17000 + SLOT * 500
 SSH_PORT_BASE = 22000 + SLOT * 200
 SSH_KEY_FILE = 'id_ed25519.key'
 SSH_PUBKEY_FILE = SSH_KEY_FILE + '.pub'
 HOST_ID = 1
-USE_CLIENT_TAP = False
-USE_NETNS = False
+
+__all__ = [
+    'Node', 'connect', 'start', 'finish', 'SLOT', 'retry', 'image',
+]
 
 
 # Special thanks to:
@@ -56,13 +48,13 @@ def retry(fn, timeout=180) -> None:
     if not fn(True):
         raise Exception("action timed out")
 
-class Node():
+class Node:
     """A Gluon node, booted as a QEMU guest by :func:`start`.
 
     Calls before :func:`start` (mesh links, uci settings, domain) are
     recorded and applied while the guest is configured; calls after run
-    on the booted node over SSH. ``dbg`` writes a timestamped line to
-    the node's log.
+    on the booted node over SSH. ``dbg`` prints a timestamped line to
+    stdout; the node console is written to the log file by QEMU.
     """
 
     max_id = 0
@@ -70,6 +62,8 @@ class Node():
     all_nodes = []
 
     def __init__(self):
+        if Node.max_id >= 99:
+            raise ValueError('at most 99 nodes per slot')
         Node.max_id += 1
         Node.all_nodes += [self]
         self.id = Node.max_id
@@ -78,7 +72,6 @@ class Node():
         self.if_index_max = 1
         self.uci_sets = []
         self.uci_commits = []
-        self.domain_code = None
         self.configured = False
         self.addresses = []
         self.client_tap = False  # host tap on the client interface (requires root)
@@ -90,6 +83,8 @@ class Node():
         self.if_index_max += 1
         ifname = 'eth' + str(self.if_index_max)
         if _port is None:
+            if Node.max_port >= MESH_PORT_BASE + 499:
+                raise ValueError('at most 499 mesh links per slot')
             Node.max_port += 1
             port = Node.max_port
             conn_type = 'listen'
@@ -102,29 +97,26 @@ class Node():
         return ifname
 
     def set_fastd_secret(self, secret):
-        assert(type(secret) == str)
-        assert(len(secret) == 64)
-        for k in secret:
-            assert(k in "1234567890abcdef")
+        if (not isinstance(secret, str) or len(secret) != 64
+                or any(k not in "1234567890abcdef" for k in secret)):
+            raise ValueError('fastd secret must be 64 lowercase hex characters')
         self.uci_set('fastd', 'mesh_vpn', 'secret', secret)
         self.uci_set('fastd', 'mesh_vpn', 'enabled', 1)
 
     def uci_set(self, config, section, option, value):
         """Set a uci option, applied before gluon-reconfigure runs."""
-        self.uci_sets += ["uci set {}.{}.{}='{}'".format(
-            config, section, option, value)]
-        self.uci_commits += ["uci commit {}".format(config)]
+        self.uci_sets += [f"uci set {config}.{section}.{option}={shlex.quote(str(value))}"]
+        self.uci_commits += [f"uci commit {config}"]
 
     def set_domain(self, domain_code):
         """Put the node in a site domain, for multidomain sites."""
         self.uci_set('gluon', 'core', 'domain', domain_code)
-        self.domain_code = domain_code
 
     @property
     def if_client(self):
         # Host-visible when the node has a client tap, so it carries the
         # slot; parallel runs would otherwise create the same interface.
-        return "client%d_%d" % (SLOT, self.id)
+        return f'client{SLOT}_{self.id}'
 
     def execute_in_background(self, cmd, _msg=True):
         """Start a command on the node without waiting. The handle's
@@ -147,8 +139,21 @@ class Node():
                     node.dbg(f'Command "{cmd}" started in background.')
 
             def cancel(self):
-                self.process.send_signal('INT')
-                loop.run_until_complete(self.task)
+                async def wait_started():
+                    while self.process is None and not self.task.done():
+                        await asyncio.sleep(0.01)
+
+                if self.process is None and not self.task.done():
+                    loop.run_until_complete(wait_started())
+                if self.process is not None and not self.task.done():
+                    try:
+                        self.process.send_signal('INT')
+                    except Exception:
+                        pass
+                if not self.task.done():
+                    loop.run_until_complete(self.task)
+                else:
+                    self.task.result()
                 self.node.dbg(f'Sent SIGINT to command "{self.cmd}".')
 
         return bg_cmd(self, cmd)
@@ -206,11 +211,12 @@ class Node():
             # client_tap nodes are reached over the client interface only
             # in config mode; afterwards the tap may live in a client
             # netns, so the WAN hostfwd port is used.
-            if USE_CLIENT_TAP or (self.node.client_tap and not self.node.configured):
+            if self.node.client_tap and not self.node.configured:
                 # client iface link local addr
                 ifname = self.node.if_client
                 host_id = HOST_ID
-                lladdr = "fe80::5054:%02xff:fe%02x:34%02x" % (host_id, self.node.id, 2)
+                lladdr = (f'fe80::5054:{host_id:02x}ff:fe{self.node.id:02x}'
+                    ':3402')
                 addr = lladdr + '%' + ifname
                 port = 22
             else:
@@ -241,42 +247,10 @@ class Node():
             self.conn.close()
 
 
-class MobileClient():
-
-    max_id = 0
-
-    def __init__(self):
-        MobileClient.max_id += 1
-        self.current_node = None
-        self.ifname_peer = 'mobile' + str(MobileClient.max_id) + '_peer'
-        self.ifname = 'mobile' + str(MobileClient.max_id)
-        self.netns = 'mobile' + str(MobileClient.max_id)
-
-        run('ip netns add ' + self.netns)
-        run_in_netns(self.netns, 'ip link del ' + self.ifname)
-        run('ip link add ' + self.ifname + ' type veth peer name ' + self.ifname_peer)
-        run('ip link set ' + self.ifname + ' address de:ad:be:ee:ff:01 netns ' + self.netns + ' up')
-        run('ip link set ' + self.ifname + ' up')
-
-    def move_to(self, node):
-        netns_new = "%s_client" % node.hostname
-        bridge_new = "br_" + node.if_client
-
-        if self.current_node is not None:
-            netns_old = "%s_client" % self.current_node.hostname
-            run_in_netns(netns_old, 'ip link set ' + self.ifname_peer + ' netns ' + netns_new + ' up')
-        else:
-            run('ip link set ' + self.ifname_peer + ' netns ' + netns_new + ' up')
-
-        run_in_netns(netns_new, 'ip link set ' + self.ifname_peer + ' master ' + bridge_new)
-
-        self.current_node = node
-
 def run(cmd):
-    subprocess.run(cmd, shell=True)
-
-def run_in_netns(netns, cmd):
-    subprocess.run('ip netns exec ' + netns + ' ' + cmd, shell=True)
+    res = subprocess.run(cmd, shell=True, capture_output=True, text=True)
+    if res.returncode != 0:
+        raise Exception(f'command failed: {cmd}\n{res.stdout}{res.stderr}')
 
 stdout_buffers = {}
 processes = {}
@@ -289,13 +263,13 @@ async def gen_qemu_call(image, node):
     if not os.path.exists(imgdir):
         os.mkdir(imgdir)
 
-    imgfile = os.path.join(imgdir, '%02x.img' % node.id)
+    imgfile = os.path.join(imgdir, f'{node.id:02x}.img')
     shutil.copyfile(image, imgfile)
 
     # TODO: machine identifier
     host_id = HOST_ID
-    nat_mac = "52:54:%02x:%02x:34:%02x" % (host_id, node.id, 1)
-    client_mac = "52:54:%02x:%02x:34:%02x" % (host_id, node.id, 2)
+    nat_mac = f'52:54:{host_id:02x}:{node.id:02x}:34:01'
+    client_mac = f'52:54:{host_id:02x}:{node.id:02x}:34:02'
 
     mesh_ifaces = []
     mesh_id = 1
@@ -309,15 +283,19 @@ async def gen_qemu_call(image, node):
 
     for _, _, conn_type, port in node.mesh_links:
         if conn_type not in ['listen', 'connect']:
-            raise ValueError('conn_type invalid: ' + str(conn_type))
+            raise ValueError(f'conn_type invalid: {conn_type}')
 
         if conn_type == 'connect':
-            await wait_bash_cmd('while ! ss -tlp4n | grep ":' + str(port) + '" &>/dev/null; do sleep 1; done;')
+            await wait_bash_cmd(
+                f'while ! ss -tlp4n | grep ":{port}" &>/dev/null;'
+                ' do sleep 1; done;')
 
         mesh_ifaces += [
-            '-device', (eth_driver + ',addr=0x%02x,netdev=mynet%d,id=m_nic%d,mac=' + \
-                "52:54:%02x:%02x:34:%02x") % (10 + mesh_id, mesh_id, mesh_id, host_id, node.id, 10 + mesh_id),
-            '-netdev', 'socket,id=mynet%d,%s=:%d' % (mesh_id, conn_type, port)
+            '-device', (f'{eth_driver},addr=0x{10 + mesh_id:02x},'
+                f'netdev=mynet{mesh_id},id=m_nic{mesh_id},'
+                f'mac=52:54:{host_id:02x}:{node.id:02x}:{10 + mesh_id:02x}'),
+            '-netdev',
+            f'socket,id=mynet{mesh_id},{conn_type}=127.0.0.1:{port}'
         ]
 
         mesh_id += 1
@@ -325,16 +303,18 @@ async def gen_qemu_call(image, node):
     ssh_port = SSH_PORT_BASE + node.id
     ssh_port_configured = SSH_PORT_BASE + 100 + node.id
 
-    wan_netdev = 'user,id=hn1,hostfwd=tcp::' + str(ssh_port_configured) + '-10.0.2.15:22'
+    wan_netdev = ('user,id=hn1,hostfwd=tcp:127.0.0.1:'
+        f'{ssh_port_configured}-10.0.2.15:22')
 
-    if USE_CLIENT_TAP or node.client_tap:
-        client_netdev = 'tap,id=hn2,script=no,downscript=no,ifname=%s' % node.if_client
+    if node.client_tap:
+        client_netdev = (f'tap,id=hn2,script=no,downscript=no,'
+            f'ifname={node.if_client}')
     else:
         # in config mode, the device is used for configuration with net 192.168.1.0/24
-        client_netdev = 'user,id=hn2,hostfwd=tcp::' + str(ssh_port) + '-192.168.1.1:22,net=192.168.1.15/24'
+        client_netdev = ('user,id=hn2,hostfwd=tcp:127.0.0.1:'
+            f'{ssh_port}-192.168.1.1:22,net=192.168.1.15/24')
 
     call = ['-nographic',
-            '-enable-kvm',
             '-m', '256',
 #            '-no-hpet',
 #            '-cpu', 'host',
@@ -342,6 +322,14 @@ async def gen_qemu_call(image, node):
             '-device', eth_driver + ',addr=0x06,netdev=hn1,id=nic1,mac=' + nat_mac,
             '-netdev', client_netdev,
             '-device', eth_driver + ',addr=0x05,netdev=hn2,id=nic2,mac=' + client_mac]
+
+    accel = os.environ.get('GLUON_QEMU_ACCEL')
+    if accel:
+        call += ['-accel', accel]
+    elif os.access('/dev/kvm', os.R_OK | os.W_OK):
+        call += ['-enable-kvm']
+    else:
+        call += ['-accel', 'tcg,thread=multi']
 
     # needed to boot combined-efi images, e.g. an OVMF firmware path
     bios = os.environ.get('GLUON_QEMU_BIOS')
@@ -356,7 +344,7 @@ async def gen_qemu_call(image, node):
     ptydir = os.path.join(workdir, 'ptys')
     if not os.path.exists(ptydir):
         os.mkdir(ptydir)
-    pty_path = os.path.join(ptydir, 'node%d' % node.id)
+    pty_path = os.path.join(ptydir, f'node{node.id}')
     if os.path.islink(pty_path):
         os.remove(pty_path)
     os.symlink(os.ttyname(slave), pty_path)
@@ -369,15 +357,18 @@ async def gen_qemu_call(image, node):
 
 async def ssh_call(p, cmd):
     res = await p.run(cmd)
+    if res.exit_status != 0:
+        raise Exception(f'command failed: {cmd}\n{res.stdout}{res.stderr}')
     return res.stdout
 
 async def set_mesh_devs(p, devs):
     # Assign the 'mesh' role; gluon-reconfigure generates the network
     # and firewall configuration from it.
     for d in devs:
-        await ssh_call(p, 'uci set gluon.iface_' + d + '=interface')
-        await ssh_call(p, "uci set gluon.iface_" + d + ".name='" + d + "'")
-        await ssh_call(p, "uci add_list gluon.iface_" + d + ".role='mesh'")
+        await ssh_call(p, f'uci set gluon.iface_{d}=interface')
+        await ssh_call(p, f'uci set gluon.iface_{d}.name={shlex.quote(d)}')
+        await ssh_call(
+            p, f"uci add_list gluon.iface_{d}.role={shlex.quote('mesh')}")
 
     await ssh_call(p, 'uci commit gluon')
 
@@ -387,54 +378,47 @@ async def add_ssh_key(p):
         content = f.read()
         await ssh_call(p, 'cat >> /etc/dropbear/authorized_keys <<EOF\n' + content)
 
-async def wait_bash_cmd(cmd):
+async def wait_bash_cmd(cmd, timeout=60):
     proc = await asyncio.create_subprocess_exec(shutil.which("bash"), '-c', cmd)
-
-    # Wait for the subprocess exit
-    await proc.wait()
+    try:
+        status = await asyncio.wait_for(proc.wait(), timeout)
+    except TimeoutError:
+        proc.kill()
+        await proc.wait()
+        raise TimeoutError('timed out waiting for: ' + cmd)
+    if status != 0:
+        raise Exception(f'shell command failed ({status}): {cmd}')
 
 async def configure_client_if(node):
     dbg = debug_print(initial_time, node.hostname)
     ifname = node.if_client
 
-    dbg('waiting for iface ' + ifname + ' to appear')
+    dbg(f'waiting for iface {ifname} to appear')
 
-    await wait_bash_cmd('while ! ip link show dev ' + ifname + ' &>/dev/null; do sleep 1; done;')
+    await wait_bash_cmd(
+        f'while ! ip link show dev {ifname} &>/dev/null;'
+        ' do sleep 1; done;')
 
     host_id = HOST_ID
     # set mac of client tap iface on host system
-    client_iface_mac = "aa:54:%02x:%02x:34:%02x" % (host_id, node.id, 2)
-    run('ip link set ' + ifname + ' address ' + client_iface_mac)
-    run('ip link set ' + ifname + ' up')
-    # await wait_bash_cmd('while ! ping -c 1 ' + addr + ' &>/dev/null; do sleep 1; done;')
-    dbg('iface ' + ifname + ' appeared')
-
-def configure_netns(node):
-    dbg = debug_print(initial_time, node.hostname)
-    # create netns
-    netns = "%s_client" % node.hostname
-    ifname = node.if_client
-    # TODO: delete them correctly
-    # Issue with mountpoints yet http://man7.org/linux/man-pages/man7/mount_namespaces.7.html
-    use_netns = False
-
-    run('ip netns add ' + netns)
-    gen_etc_hosts_for_netns(netns)
-
-    # move iface to netns
-    dbg('moving ' + ifname + ' to netns ' + netns)
-    run('ip link set netns ' + netns + ' dev ' + ifname)
-    run_in_netns(netns, 'ip link set lo up')
-    run_in_netns(netns, 'ip link set ' + ifname + ' up')
-    run_in_netns(netns, 'ip link delete br_' + ifname + ' type bridge 2> /dev/null || true')  # force deletion
-    run_in_netns(netns, 'ip link add name br_' + ifname + ' type bridge')
-    run_in_netns(netns, 'ip link set ' + ifname + ' master br_' + ifname)
-    run_in_netns(netns, 'ip link set br_' + ifname + ' up')
+    client_iface_mac = f'aa:54:{host_id:02x}:{node.id:02x}:34:02'
+    run(f'ip link set {ifname} address {client_iface_mac}')
+    run(f'ip link set {ifname} up')
+    dbg(f'iface {ifname} appeared')
 
 async def configure_node(initial_time, node):
+    global config_error
+    try:
+        await _configure_node(initial_time, node)
+    except Exception as exc:
+        if config_error is None:
+            config_error = exc
+        raise
+
+async def _configure_node(initial_time, node):
     dbg = debug_print(initial_time, node.hostname)
 
-    if USE_CLIENT_TAP or node.client_tap:
+    if node.client_tap:
         await configure_client_if(node)
 
     dbg('configuring node')
@@ -447,38 +431,19 @@ async def configure_node(initial_time, node):
     node.configured = True
 
     # wait till all nodes are configured
-    for n in Node.all_nodes:
-        while not n.configured:
-            await asyncio.sleep(1)
+    while not all(n.configured for n in Node.all_nodes):
+        if config_error is not None:
+            raise Exception(f'another node failed to configure: {config_error}')
+        await asyncio.sleep(1)
 
     # add /etc/hosts entries
     async with Node.ssh_conn(node) as conn:
         await add_hosts(conn)
         dbg('/etc/hosts is now adjusted')
 
-    if USE_CLIENT_TAP and USE_NETNS:
-        configure_netns(node)
-
-async def install_client(initial_time, node):
-    clientname = "client" + str(node.id)
-    dbg = debug_print(initial_time, clientname)
-
-    # spawn client shell
-    shell = os.environ.get('SHELL') or '/bin/bash'
-    spawn_in_tmux(clientname, 'ip netns exec ' + netns + ' ' + shell)
-
-    # spawn ssh shell
-    ssh_opts = ('-o UserKnownHostsFile=/dev/null '
-        '-o StrictHostKeyChecking=no '
-        '-i ' + SSH_KEY_FILE + ' ')
-    spawn_in_tmux(node.hostname, 'ip netns exec ' + netns + ' /bin/bash -c "while ! ssh ' + ssh_opts + ' root@' + node.next_node_addr + '; do sleep 1; done"')
-
-def spawn_in_tmux(title, cmd):
-    run('tmux -S test new-window -d -n ' + title + ' ' + cmd)
-
 async def read_to_buffer(node):
     while processes.get(node.id) is None:
-        await asyncio.sleep(0)
+        await asyncio.sleep(0.01)
     process = processes[node.id]
     master = masters[node.id]
     stdout_buffers[node.id] = b""
@@ -489,7 +454,9 @@ async def read_to_buffer(node):
 
     with open(os.path.join(logdir, node.hostname + '.log'), 'wb') as f1:
         while True:
-            b = await process.stdout.read(1) # TODO: is this unbuffered?
+            b = await process.stdout.read(1024)
+            if not b:
+                break
             stdout_buffers[node.id] += b
             try:
                 os.write(master, b)
@@ -497,17 +464,21 @@ async def read_to_buffer(node):
                 # ignore the blocking error, when slave side is not opened
                 pass
             f1.write(b)
-            if b == b'\n':
-                f1.flush()
+            f1.flush()
 
-async def wait_for(node, b):
+async def wait_for(node, b, timeout=180):
     i = node.id
+    needle = b.encode('utf-8')
+    deadline = time.monotonic() + timeout
     while stdout_buffers.get(i) is None:
-        await asyncio.sleep(0)
-    while True:
-        if b.encode('utf-8') in stdout_buffers[i]:
-            return
-        await asyncio.sleep(0)
+        if time.monotonic() >= deadline:
+            raise TimeoutError('timed out waiting for console data on '
+                + node.hostname)
+        await asyncio.sleep(0.01)
+    while needle not in stdout_buffers[i]:
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f'timed out waiting for {b!r} on {node.hostname}')
+        await asyncio.sleep(0.05)
 
 async def add_hosts(p):
     host_entries = ""
@@ -522,7 +493,7 @@ async def add_hosts(p):
 def debug_print(since, hostname):
     def printfn(message):
         delta = time.time() - since
-        print('[{delta:>8.2f} | {hostname:<9}] {message}'.format(delta=delta, hostname=hostname, message=message))
+        print(f'[{delta:>8.2f} | {hostname:<9}] {message}')
     return printfn
 
 async def config_node(initial_time, node, ssh_conn):
@@ -564,29 +535,9 @@ async def config_node(initial_time, node, ssh_conn):
     await wait_for(node, 'Please press Enter to activate this console.')
     dbg('console appeared (again)')
 
-    #ssh_call(p, 'uci set fastd.mesh_vpn.enabled=0')
-    #ssh_call(p, 'uci commit fastd')
-    #ssh_call(p, '/etc/init.d/fastd stop mesh_vpn')
-
-def gen_etc_hosts_for_netns(netns):
-    # use /etc/hosts and extend it
-    with open('/etc/hosts') as h:
-        p = '/etc/netns/'
-        if not os.path.exists(p):
-            os.mkdir(p)
-        p += netns + '/'
-        if not os.path.exists(p):
-            os.mkdir(p)
-        p += 'hosts'
-        with open(p, 'w') as f:
-            f.write(h.read())
-            f.write('\n')
-            f.write(host_entries)
-
-host_entries = ""
 bathost_entries = ""
 configured = False
-global loop
+config_error = None
 loop = None
 config_tasks = []
 args = None
@@ -614,20 +565,21 @@ def start():
     args = parser.parse_args()
 
     if args.use_tmp_workdir:
-        workdir = os.path.join('/tmp', 'gluon-qemu-testlab')
-
-        if not os.path.exists(workdir):
-            os.mkdir(workdir)
-
-    #if os.environ.get('TMUX') is None and not 'notmux' in sys.argv:
-    #    os.execl('/usr/bin/tmux', 'tmux', '-S', 'test', 'new', sys.executable, '-i', *sys.argv)
+        workdir = os.path.join('/tmp', f'gluon-qemu-testlab-{SLOT}')
+        os.makedirs(workdir, exist_ok=True)
 
     sshdir = os.path.join(workdir, 'ssh')
     if not os.path.exists(sshdir):
         os.mkdir(sshdir)
 
-    if not os.path.exists(os.path.join(sshdir, SSH_PUBKEY_FILE)):
-        run('ssh-keygen -t ed25519 -f ' + os.path.join(sshdir, SSH_KEY_FILE) + ' -N \'\'')
+    key_path = os.path.join(sshdir, SSH_KEY_FILE)
+    pub_path = os.path.join(sshdir, SSH_PUBKEY_FILE)
+    if not os.path.exists(key_path):
+        if os.path.exists(pub_path):
+            os.unlink(pub_path)
+        run(f'ssh-keygen -t ed25519 -f {shlex.quote(key_path)} -N ""')
+    elif not os.path.exists(pub_path):
+        run(f'ssh-keygen -y -f {shlex.quote(key_path)} > {shlex.quote(pub_path)}')
 
     global loop
     loop = asyncio.new_event_loop()
@@ -647,14 +599,14 @@ def start():
         atexit.register(discard_artifacts)
 
     host_id = HOST_ID
-    global host_entries
     global bathost_entries
     global config_tasks
 
-    for node in Node.all_nodes:
-        bathost_entries += "52:54:{host_id:02x}:{node.id:02x}:34:02 {node.hostname}\n".format(node=node, host_id=host_id)
+    global config_error
+    config_error = None
 
-    bathost_entries += "de:ad:be:ee:ff:01 mobile1\n"
+    for node in Node.all_nodes:
+        bathost_entries += f"52:54:{host_id:02x}:{node.id:02x}:34:02 {node.hostname}\n"
 
     for node in Node.all_nodes:
         loop.create_task(gen_qemu_call(image, node))
@@ -663,16 +615,36 @@ def start():
 
     configured = True
 
-    for config_task in config_tasks:
-        loop.run_until_complete(config_task)
+    try:
+        for config_task in config_tasks:
+            loop.run_until_complete(config_task)
+    except BaseException:
+        for task in config_tasks:
+            if not task.done():
+                task.cancel()
+        raise
 
     return loop
 
 def discard_artifacts():
-    """Remove the per-node image copies, ssh key and console symlinks.
-    The logs stay."""
-    for d in ('images', 'ssh', 'ptys'):
-        shutil.rmtree(os.path.join(workdir, d), ignore_errors=True)
+    """Remove generated image copies, SSH keys and console symlinks.
+    The logs and tracked placeholders stay."""
+    imagedir = os.path.join(workdir, 'images')
+    if os.path.isdir(imagedir):
+        for name in os.listdir(imagedir):
+            if name.endswith('.img'):
+                os.unlink(os.path.join(imagedir, name))
+    for name in (SSH_KEY_FILE, SSH_PUBKEY_FILE):
+        try:
+            os.unlink(os.path.join(workdir, 'ssh', name))
+        except FileNotFoundError:
+            pass
+    ptydir = os.path.join(workdir, 'ptys')
+    if os.path.isdir(ptydir):
+        for name in os.listdir(ptydir):
+            path = os.path.join(ptydir, name)
+            if name.startswith('node') and os.path.islink(path):
+                os.unlink(path)
 
 def finish():
     """Shut the nodes down. With ``--run-forever`` they stay up for
@@ -690,11 +662,6 @@ def finish():
 def connect(a, b):
     """Put a mesh link between two nodes: a segment only they share."""
     a.add_mesh_link(b)
-
-def new_loop():
-    global loop
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
 
 
 initial_time = time.time()
