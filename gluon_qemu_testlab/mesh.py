@@ -15,16 +15,56 @@ import time
 from itertools import pairwise
 from pathlib import Path
 
-from .pynet import SLOT, Node, connect, find_program
+from .pynet import (
+    SLOT,
+    CommandError,
+    Node,
+    TestlabError,
+    connect,
+    find_program,
+)
 
 __all__ = [
-    'CONVERGENCE_TIMEOUT', 'DNS_NAME', 'PROTOCOLS', 'RESPONDD_MAXDELAY',
-    'V4_TARGET', 'V6_TARGET', 'Client', 'as_mesh_vpn', 'attach_client',
-    'capture_while', 'chain', 'dump_firewall', 'flood_multicast',
-    'full_mesh', 'mesh_dev', 'mesh_tx', 'node_addr', 'pair', 'ping', 'proto',
-    'reaches_internet', 'resolves_dns', 'respondd_dev', 'respondd_query',
-    'send_from', 'uplink_routable', 'wait_all_connected', 'wait_connected',
-    'wait_neighbours', 'wait_uplink',
+    'CONVERGENCE_TIMEOUT',
+    'DNS_NAME',
+    'PROTOCOLS',
+    'RESPONDD_MAXDELAY',
+    'V4_TARGET',
+    'V6_TARGET',
+    'CaptureError',
+    'CaptureReadError',
+    'Client',
+    'ClientAddressError',
+    'ClientError',
+    'MeshDeviceError',
+    'MeshError',
+    'MissingTapError',
+    'ProtocolDetectionError',
+    'RootRequiredError',
+    'UnsupportedProtocolError',
+    'as_mesh_vpn',
+    'attach_client',
+    'capture_while',
+    'chain',
+    'dump_firewall',
+    'flood_multicast',
+    'full_mesh',
+    'mesh_dev',
+    'mesh_tx',
+    'node_addr',
+    'pair',
+    'ping',
+    'proto',
+    'reaches_internet',
+    'resolves_dns',
+    'respondd_dev',
+    'respondd_query',
+    'send_from',
+    'uplink_routable',
+    'wait_all_connected',
+    'wait_connected',
+    'wait_neighbours',
+    'wait_uplink',
 ]
 
 #: Routing protocols the rig knows how to drive.
@@ -37,29 +77,103 @@ _DETECT = {
     'batman-adv': 'batctl',
 }
 
-_proto = None
+IPV4 = 4
+IPV6 = 6
+
+
+class MeshError(TestlabError):
+    """Base class for mesh helper errors."""
+
+
+class ProtocolDetectionError(MeshError):
+    def __str__(self):
+        return 'could not detect mesh routing protocol'
+
+
+class UnsupportedProtocolError(MeshError):
+    def __init__(self, protocol, capability=None):
+        self.protocol = protocol
+        self.capability = capability
+        super().__init__(protocol, capability)
+
+    def __str__(self):
+        if self.capability is None:
+            return f'unsupported mesh routing protocol: {self.protocol}'
+        return f'no {self.capability} known for {self.protocol}'
+
+
+class MeshDeviceError(MeshError):
+    def __str__(self):
+        return 'node has no mesh-facing device'
+
+
+class CaptureError(MeshError):
+    def __init__(self, status, stderr):
+        self.status = status
+        self.stderr = stderr
+        super().__init__(status, stderr)
+
+    def __str__(self):
+        return f'tcpdump failed ({self.status}): {self.stderr}'
+
+
+class CaptureReadError(MeshError):
+    def __init__(self, stderr):
+        self.stderr = stderr
+        super().__init__(stderr)
+
+    def __str__(self):
+        return f'tcpdump failed to read capture: {self.stderr}'
+
+
+class ClientError(MeshError):
+    """Attached client setup or operation failed."""
+
+
+class RootRequiredError(ClientError):
+    def __str__(self):
+        return 'client taps require running the scenario as root'
+
+
+class MissingTapError(ClientError):
+    def __init__(self, ifname):
+        self.ifname = ifname
+        super().__init__(ifname)
+
+    def __str__(self):
+        return (f'client tap {self.ifname} does not exist; '
+                'call start() before Client.move_to()')
+
+
+class ClientAddressError(ClientError):
+    def __init__(self, hostname):
+        self.hostname = hostname
+        super().__init__(hostname)
+
+    def __str__(self):
+        return f'client got no SLAAC address on {self.hostname}'
 
 
 # --- topologies ---
 
-def pair():
+def pair(lab=None):
     """Two directly connected nodes."""
-    a, b = Node(), Node()
+    a, b = Node(lab=lab), Node(lab=lab)
     connect(a, b)
     return a, b
 
 
-def chain(n):
+def chain(n, lab=None):
     """n nodes connected in a line: 1 - 2 - ... - n."""
-    nodes = [Node() for _ in range(n)]
+    nodes = [Node(lab=lab) for _ in range(n)]
     for x, y in pairwise(nodes):
         connect(x, y)
     return nodes
 
 
-def full_mesh(n):
+def full_mesh(n, lab=None):
     """n nodes, every pair directly connected."""
-    nodes = [Node() for _ in range(n)]
+    nodes = [Node(lab=lab) for _ in range(n)]
     for i, x in enumerate(nodes):
         for y in nodes[i + 1:]:
             connect(x, y)
@@ -70,17 +184,17 @@ def full_mesh(n):
 
 def proto(node):
     """Routing protocol of the image, detected once on a running node."""
-    global _proto
-    if _proto is None:
+    lab = node.lab
+    if lab.protocol is None:
         for name, binary in _DETECT.items():
             status, _ = node.execute('which ' + binary)
             if status == 0:
-                _proto = name
+                lab.protocol = name
                 break
         else:
-            raise Exception('could not detect mesh routing protocol')
-        node.dbg('detected mesh protocol: ' + _proto)
-    return _proto
+            raise ProtocolDetectionError()
+        node.dbg('detected mesh protocol: ' + lab.protocol)
+    return lab.protocol
 
 
 def wait_neighbours(node, count):
@@ -96,7 +210,7 @@ def node_addr(node):
     p = proto(node)
     if p == 'batman-adv':
         return node.hostname  # pynet's /etc/hosts entries
-    raise Exception('no node address known for ' + p)
+    raise UnsupportedProtocolError(p, 'node address')
 
 
 def wait_connected(frm, to):
@@ -108,7 +222,7 @@ def wait_connected(frm, to):
         mac = to.succeed('cat /sys/class/net/primary0/address')
         frm.wait_until_succeeds(f"batctl o -H | grep -q '{mac}'", timeout)
     else:
-        raise Exception('no route check known for ' + p)
+        raise UnsupportedProtocolError(p, 'route check')
 
 
 def wait_all_connected(nodes):
@@ -138,9 +252,9 @@ V6_TARGET = os.environ.get('GLUON_TEST_V6_TARGET', '2606:4700:4700::1111')
 DNS_NAME = os.environ.get('GLUON_TEST_DNS_NAME', 'one.one.one.one')
 
 
-def wait_uplink(node, family=6):
+def wait_uplink(node, family=IPV6):
     """Wait until the node's uplink has an address and a default route."""
-    if family == 4:
+    if family == IPV4:
         node.wait_until_succeeds('ip -4 addr show dev br-wan | grep -q "inet "')
         node.wait_until_succeeds(
             'ip -4 route show table all | grep "^default" | grep -q br-wan')
@@ -154,11 +268,11 @@ def wait_uplink(node, family=6):
             'ip -6 route show table all | grep "^default" | grep -q br-wan')
 
 
-def uplink_routable(node, family=6):
+def uplink_routable(node, family=IPV6):
     """True if the uplink has an address usable as source for global
     traffic. Private IPv4 works through the upstream NAT; the deprecated
     fec0::/64 from QEMU's user networking is never picked as a source."""
-    if family == 4:
+    if family == IPV4:
         cmd = 'ip -4 addr show dev br-wan | grep -q "inet "'
     else:
         cmd = 'ip -6 addr show dev br-wan | grep -qE "inet6 [23]"'
@@ -166,9 +280,9 @@ def uplink_routable(node, family=6):
     return status == 0
 
 
-def reaches_internet(node, family=6, target=None):
+def reaches_internet(node, family=IPV6, target=None):
     """True if the node can reach the given address off-mesh."""
-    target = target or (V4_TARGET if family == 4 else V6_TARGET)
+    target = target or (V4_TARGET if family == IPV4 else V6_TARGET)
     status, _ = node.execute(f'ping -{family} -c 3 -W 5 {target}')
     return status == 0
 
@@ -244,15 +358,12 @@ def capture_while(client, pcap_filter, action, seconds=4):
             proc.terminate()
             _, err = proc.communicate()
         if proc.returncode not in (0, -15):
-            msg = (f'tcpdump failed ({proc.returncode}): '
-                   + err.decode(errors='replace'))
-            raise Exception(msg)
+            raise CaptureError(proc.returncode, err.decode(errors='replace'))
         res = subprocess.run(  # noqa: S603
             [tcpdump, '-nn', '-r', str(pcap)],
             capture_output=True, text=True, check=False)
         if res.returncode != 0:
-            msg = 'tcpdump failed to read capture: ' + res.stderr
-            raise Exception(msg)
+            raise CaptureReadError(res.stderr)
         return len([line for line in res.stdout.splitlines() if line.strip()])
 
 
@@ -264,7 +375,7 @@ def mesh_dev(node):
         ' [ -e /sys/class/net/$d ] && echo $d && break; done')
     dev = out.strip()
     if not dev:
-        raise Exception('node has no mesh-facing device')
+        raise MeshDeviceError()
     return dev
 
 
@@ -315,7 +426,7 @@ def attach_client(node):
     """Give node a host tap on its client interface, so a Client can
     attach to it. Must be called before start(); requires root."""
     if os.geteuid() != 0:
-        raise Exception('client taps require running the scenario as root')
+        raise RootRequiredError()
     node.client_tap = True
 
 
@@ -355,9 +466,9 @@ class Client:
             args, capture_output=True, text=True, check=False)
         if check and res.returncode != 0:
             # CalledProcessError hides captured stderr; include it
-            cmd = ' '.join(str(arg) for arg in args)
-            msg = f'host command failed: {cmd}\n{res.stdout}{res.stderr}'
-            raise Exception(msg)
+            raise CommandError(
+                ' '.join(str(arg) for arg in args), res.returncode,
+                res.stdout + res.stderr)
         return res.stdout
 
     def run(self, cmd, check=True):
@@ -381,9 +492,7 @@ class Client:
         if node in self._attached:
             return
         if not self._tap_exists(node):
-            raise Exception(
-                f'client tap {node.if_client} does not exist; call start() '
-                'before Client.move_to()')
+            raise MissingTapError(node.if_client)
         ip = find_program('ip')
         self._host(
             [ip, 'link', 'set', node.if_client, 'netns', self.netns])
@@ -415,7 +524,7 @@ class Client:
                 if line.startswith('inet6 ') and 'tentative' not in line:
                     return line.split()[1].split('/')[0]
             time.sleep(1)
-        raise Exception('client got no SLAAC address on ' + self.at.hostname)
+        raise ClientAddressError(self.at.hostname)
 
     def succeed(self, cmd):
         """Run a command in the client's network namespace."""

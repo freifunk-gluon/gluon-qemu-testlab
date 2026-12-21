@@ -9,63 +9,51 @@ from gluon_qemu_testlab.pynet import Node, connect, retry
 class DriverTest(unittest.TestCase):
 
     def setUp(self):
-        self._max_id = Node.max_id
-        self._max_port = Node.max_port
-        self._all_nodes = list(Node.all_nodes)
-        self._workdir = pynet.workdir
-
-    def tearDown(self):
-        Node.max_id = self._max_id
-        Node.max_port = self._max_port
-        Node.all_nodes[:] = self._all_nodes
-        pynet.workdir = self._workdir
-
-    def reset_nodes(self):
-        Node.max_id = 0
-        Node.max_port = pynet.MESH_PORT_BASE
-        Node.all_nodes[:] = []
+        self.lab = pynet.Lab()
 
     def test_uci_quoting_and_secret_validation(self):
-        node = Node()
+        node = Node(lab=self.lab)
         node.uci_set('wireless', 'wlan0', 'ssid', "foo'bar")
         self.assertEqual(
             node.uci_sets[-1],
             "uci set wireless.wlan0.ssid='foo'\"'\"'bar'")
         node.set_domain('test')
         self.assertIn('uci set gluon.core.domain=test', node.uci_sets)
-        with self.assertRaises(ValueError):
+        with self.assertRaises(pynet.FastdSecretError):
             node.set_fastd_secret('not-hex')
-        node.set_fastd_secret('0' * 64)
+        node.set_fastd_secret('0' * pynet.FASTD_SECRET_LENGTH)
         self.assertIn(
-            'uci set fastd.mesh_vpn.secret=' + '0' * 64,
+            'uci set fastd.mesh_vpn.secret=' + '0' * pynet.FASTD_SECRET_LENGTH,
             node.uci_sets)
 
     def test_topology_and_limits(self):
-        self.reset_nodes()
-        a, b = mesh.pair()
+        a, b = mesh.pair(lab=self.lab)
         self.assertEqual([a.hostname, b.hostname], ['node1', 'node2'])
         self.assertEqual(a.mesh_links[0][3], pynet.MESH_PORT_BASE + 1)
-        self.reset_nodes()
-        nodes = mesh.chain(3)
+
+        self.lab = pynet.Lab()
+        nodes = mesh.chain(3, lab=self.lab)
         self.assertEqual([n.hostname for n in nodes],
                          ['node1', 'node2', 'node3'])
 
-        self.reset_nodes()
-        Node.max_id = 99
-        with self.assertRaises(ValueError):
-            Node()
+        self.lab = pynet.Lab()
+        nodes = [Node(lab=self.lab) for _ in range(pynet.MAX_NODES)]
+        self.assertEqual(nodes[-1].id, pynet.MAX_NODES)
+        with self.assertRaises(pynet.NodeLimitError):
+            Node(lab=self.lab)
 
-        self.reset_nodes()
-        a = Node()
-        b = Node()
-        Node.max_port = pynet.MESH_PORT_BASE + 499
-        with self.assertRaises(ValueError):
+        self.lab = pynet.Lab()
+        a = Node(lab=self.lab)
+        b = Node(lab=self.lab)
+        for _ in range(pynet.MAX_LINKS):
+            connect(a, b)
+        with self.assertRaises(pynet.LinkLimitError):
             connect(a, b)
 
     def test_discard_artifacts_keeps_placeholders(self):
         with tempfile.TemporaryDirectory() as workdir:
             root = pathlib.Path(workdir)
-            pynet.workdir = root
+            lab = pynet.Lab(workdir=root)
             for sub in ('images', 'ssh', 'ptys', 'logs'):
                 (root / sub).mkdir()
             for rel in ('images/.keep', 'images/01.img', 'ssh/.keep',
@@ -75,7 +63,7 @@ class DriverTest(unittest.TestCase):
             (root / 'ssh' / 'node1.sh').symlink_to('../scripts/ssh.sh')
             (root / 'ptys' / 'node1').symlink_to('/dev/null')
 
-            pynet.discard_artifacts()
+            lab.discard_artifacts()
 
             for rel in ('images/.keep', 'ssh/.keep', 'ptys/.keep',
                         'logs/node1.log'):
@@ -90,10 +78,11 @@ class DriverTest(unittest.TestCase):
 class AsyncDriverTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_wait_bash_cmd_checks_status_and_timeout(self):
-        with self.assertRaises(Exception) as cm:
+        with self.assertRaises(pynet.CommandError) as cm:
             await pynet.wait_bash_cmd('exit 3')
+        self.assertEqual(cm.exception.status, 3)
         self.assertIn('failed (3)', str(cm.exception))
-        with self.assertRaises(TimeoutError):
+        with self.assertRaises(pynet.CommandTimeout):
             await pynet.wait_bash_cmd('sleep 5', timeout=0.05)
         await pynet.wait_bash_cmd('true')
 
@@ -102,16 +91,14 @@ class AsyncDriverTest(unittest.IsolatedAsyncioTestCase):
             id = 4242
             hostname = 'fakenode'
 
-        pynet.stdout_buffers[FakeNode.id] = b'hello'
-        try:
-            await pynet.wait_for(FakeNode(), 'hello', timeout=1)
-            with self.assertRaises(TimeoutError):
-                await pynet.wait_for(FakeNode(), 'missing', timeout=0.05)
-        finally:
-            pynet.stdout_buffers.pop(FakeNode.id, None)
+        lab = pynet.Lab()
+        lab.stdout_buffers[FakeNode.id] = b'hello'
+        await lab.wait_for(FakeNode(), 'hello', timeout=1)
+        with self.assertRaises(pynet.ConsoleTimeout):
+            await lab.wait_for(FakeNode(), 'missing', timeout=0.05)
 
     async def test_retry_bounds_wall_clock(self):
-        with self.assertRaises(Exception):
+        with self.assertRaises(pynet.TestTimeoutError):
             retry(lambda last: False, timeout=0.05)
 
 
