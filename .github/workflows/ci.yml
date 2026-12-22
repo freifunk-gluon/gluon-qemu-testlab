@@ -31,6 +31,7 @@ jobs:
           python -m compileall -q gluon_qemu_testlab scenarios tests
           python -c "from gluon_qemu_testlab.pynet import Node, connect, start, finish; from gluon_qemu_testlab.mesh import pair; a, b = pair(); assert (a.hostname, b.hostname) == ('node1', 'node2')"
           python scenarios/single.py --help
+          gluon-qemu-testlab-run --help
       - name: Run tests
         run: python -m unittest discover -s tests -v
       - name: Build wheel
