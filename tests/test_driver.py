@@ -123,6 +123,14 @@ class DriverTest(unittest.TestCase):
         with self.assertRaises(pynet.LinkLimitError):
             connect(a, b)
 
+    def test_mesh_iface_macs_are_complete(self):
+        a, _ = mesh.pair(lab=self.lab)
+        args = pynet.build_mesh_ifaces(a, pynet.HOST_ID, 'virtio-net-pci')
+        macs = [opt.removeprefix('mac=') for arg in args
+                for opt in arg.split(',') if opt.startswith('mac=')]
+        self.assertEqual(len(macs), 1)
+        self.assertRegex(macs[0], r'^([0-9a-f]{2}:){5}[0-9a-f]{2}$')
+
     def test_discard_artifacts_keeps_placeholders(self):
         with tempfile.TemporaryDirectory() as workdir:
             root = pathlib.Path(workdir)

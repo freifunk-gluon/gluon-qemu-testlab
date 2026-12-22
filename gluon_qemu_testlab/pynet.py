@@ -216,7 +216,7 @@ def build_mesh_ifaces(node, host_id, eth_driver):
             '-device',
             (f'{eth_driver},addr=0x{10 + mesh_id:02x},'
              f'netdev=mynet{mesh_id},id=m_nic{mesh_id},'
-             f'mac=52:54:{host_id:02x}:{node.id:02x}:{10 + mesh_id:02x}'),
+             f'mac=52:54:{host_id:02x}:{node.id:02x}:34:{10 + mesh_id:02x}'),
             '-netdev',
             f'socket,id=mynet{mesh_id},{conn_type}=127.0.0.1:{port}',
         ]
