@@ -38,6 +38,9 @@ firewall = [
     "scapy",
 ]
 
+[project.scripts]
+gluon-qemu-testlab-run = "gluon_qemu_testlab.runner:main"
+
 [project.urls]
 Homepage = "https://github.com/freifunk-gluon/gluon-qemu-testlab"
 

@@ -96,6 +96,26 @@ process.cancel()                               # interrupt it and wait for exit
 - `GLUON_TEST_V4_TARGET`, `GLUON_TEST_V6_TARGET`, `GLUON_TEST_DNS_NAME` —
   targets used by the uplink helpers in `gluon_qemu_testlab.mesh`
 
+## Running package tests
+
+`gluon-qemu-testlab-run` (also `python -m gluon_qemu_testlab.runner`) runs
+the tests Gluon packages ship. A test is a script in a package's `tests/`
+directory holding a `.gluon_tests` marker; it runs when its package, plus
+any `# requires: a|b c` packages, is installed on the image. The installed
+set is probed from a booted node once and cached as `<image>.packages`.
+Each test runs in its own process, `PYNET_SLOT` and `<run-dir>/<test>/`
+directory, with its output in `test.log` and the node consoles in `logs/`.
+
+```sh
+sudo "$(command -v python)" -m gluon_qemu_testlab.runner \
+    --search package --search packages --run-dir tests/run \
+    --image output/images/factory/gluon-*-x86-64.img.gz -j 2 [test ...]
+```
+
+`--image` takes a `.img` or `.img.gz` (unpacked beside the archive),
+`--all` skips the probe and runs every test, and naming tests runs only
+those.
+
 ## SSH access
 
 While a node is in config mode it is reachable on `127.0.0.1:22001`,
